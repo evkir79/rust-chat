@@ -230,7 +230,16 @@ impl App {
     pub fn on_server_line(&mut self, line: &str) -> Effect {
         match serde_json::from_str::<Event>(line) {
             Ok(event) => self.on_event(event, true),
-            Err(_) => Effect::default(),
+            Err(_) => {
+                // En server eldre enn v0.3 forstår ikke /json og svarer med ren tekst.
+                if line.contains("Ukjent kommando /json") {
+                    self.system(
+                        "Serveren kjører en eldre versjon og forstår ikke denne klienten. \
+                         Start serveren på nytt med den nye versjonen.",
+                    );
+                }
+                Effect::default()
+            }
         }
     }
 
@@ -506,6 +515,15 @@ mod tests {
         app.history_step(false);
         app.history_step(false);
         assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn warns_about_old_server() {
+        let mut app = App::new("test".into());
+        app.on_server_line("\x1b[2m* Ukjent kommando /json. Skriv /hjelp.\x1b[0m");
+        assert!(
+            matches!(&app.entries[0], Entry::System { text, .. } if text.contains("eldre versjon"))
+        );
     }
 
     #[test]
