@@ -7,7 +7,10 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient.
 - Test: `cargo test` (skjermtestene printer skjermen med `-- --nocapture`)
 - Kjør server: `cargo run`; klient: `cargo run --bin client` (eller `nc localhost 8080`)
 - Rust ligger i `/opt/homebrew/opt/rustup/bin` (Homebrew rustup)
-- CI (GitHub Actions) kjører `cargo fmt --check`, clippy og testene
+- CI (`.github/workflows/ci.yml`): fmt + clippy på Linux, `cargo test` på Linux, Windows og Mac
+- Release (`.github/workflows/release.yml`): tag `v*` → bygger `rust-chat-client-*` og `rust-chat-server-*` for windows-x64, macos-arm64, linux-x64 og lager GitHub-release. Ny versjon: bump `version` i Cargo.toml, `git tag vX.Y.Z && git push origin vX.Y.Z`
+- Klientens adresse: argument → `CHAT_ADDR` → spør (for dobbeltklikk); port 8080 legges til hvis den mangler
+- Eierens venn bruker Windows og kobler til over LAN (server startes med `CHAT_ADDR=0.0.0.0:8080`)
 
 ## Struktur
 - `src/lib.rs`: `Hub` (broadcast av `Envelope{from_id, Event}`, `users: Mutex<BTreeMap<id, Profile>>`), `Client` (`input` tolker `/nick` `/farge` `/liste` `/hjelp` og returnerer privat svar; `recv` hopper over egne hendelser; `Drop` melder avgang). `COLORS`, `LOGO`, `validate_name`

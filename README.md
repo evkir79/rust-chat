@@ -22,7 +22,17 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
  Enter send  /nick navn  /farge farge  /hjelp  Esc avslutt     ● 127.0.0.1:8080
 ```
 
-## Kjør
+## Last ned (uten Rust)
+
+Ferdige programmer for Windows, Mac og Linux ligger under [Releases](https://github.com/evkir79/rust-chat/releases/latest).
+
+**Windows:** last ned `rust-chat-client-windows-x64.exe` og dobbeltklikk. Klienten spør etter serveradressen; skriv f.eks. `192.168.10.213` (porten 8080 legges til automatisk). Viser Windows «Windows beskyttet PC-en», trykk **Mer info → Kjør likevel**: filen er ikke signert.
+
+**Mac:** last ned `rust-chat-client-macos-arm64`, og kjør `chmod +x` og `xattr -d com.apple.quarantine` på filen før du starter den.
+
+Adressen kan også gis direkte: `rust-chat-client-windows-x64.exe 192.168.10.213`.
+
+## Kjør fra kildekoden
 
 Start serveren i én terminalfane:
 
@@ -36,7 +46,15 @@ cargo run
 cargo run --bin client
 ```
 
-Du kan også koble til med `nc localhost 8080`. Adressen endres med `CHAT_ADDR`, for eksempel `CHAT_ADDR=0.0.0.0:9000 cargo run`.
+Du kan også koble til med `nc localhost 8080`. Serverens adresse endres med `CHAT_ADDR`. For at andre på samme nettverk skal kunne koble til, start den med `CHAT_ADDR=0.0.0.0:8080 cargo run`.
+
+## Ny versjon
+
+Push en tag, så bygger GitHub Actions alle filene og lager en release:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
 
 ## Kommandoer
 

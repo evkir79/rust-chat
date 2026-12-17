@@ -1,6 +1,7 @@
 //! Terminalklient for rust-chat, laget med ratatui.
 //!
-//! Kjør: `cargo run --bin client` (serveren må kjøre). Adresse: `CHAT_ADDR`.
+//! Kjør: `cargo run --bin client [adresse]` (serveren må kjøre).
+//! Adressen tas fra argumentet, ellers `CHAT_ADDR`, ellers spør klienten.
 
 mod app;
 mod ui;
@@ -21,12 +22,54 @@ enum AppEvent {
     Server(Option<String>), // None = serveren lukket tilkoblingen
 }
 
+const DEFAULT_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_PORT: u16 = 8080;
+
+/// Legger til standardporten hvis brukeren bare skrev en IP-adresse.
+fn with_port(addr: &str) -> String {
+    let addr = addr.trim();
+    if addr.contains(':') {
+        addr.to_string()
+    } else {
+        format!("{addr}:{DEFAULT_PORT}")
+    }
+}
+
+/// Spør etter serveradressen i terminalen. Tom linje gir standardadressen.
+fn ask_for_addr() -> String {
+    use std::io::Write;
+    print!("Serveradresse [{DEFAULT_ADDR}]: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    if line.trim().is_empty() {
+        DEFAULT_ADDR.to_string()
+    } else {
+        with_port(&line)
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server = std::env::var("CHAT_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let stream = TcpStream::connect(&server)
-        .await
-        .map_err(|e| anyhow::anyhow!("fikk ikke koblet til {server}: {e}. Kjører serveren?"))?;
+    // Argument, så miljøvariabel, ellers spør vi (f.eks. ved dobbeltklikk på client.exe).
+    let given = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("CHAT_ADDR").ok());
+    let asked = given.is_none();
+    let server = given.map_or_else(ask_for_addr, |a| with_port(&a));
+
+    let stream = match TcpStream::connect(&server).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            eprintln!("Fikk ikke koblet til {server}: {e}. Kjører serveren?");
+            if asked {
+                // Uten dette lukkes vinduet før man rekker å lese feilen.
+                eprintln!("Trykk Enter for å avslutte.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            std::process::exit(1);
+        }
+    };
 
     let terminal = ratatui::init();
     let result = run(terminal, stream, server).await;
@@ -122,6 +165,12 @@ mod tests {
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn adds_default_port() {
+        assert_eq!(with_port("192.168.10.213"), "192.168.10.213:8080");
+        assert_eq!(with_port(" 10.0.0.5:9000\n"), "10.0.0.5:9000");
     }
 
     fn demo_app() -> App {
