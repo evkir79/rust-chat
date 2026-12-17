@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::e2e::Identity;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rust_chat::e2e::Identity;
 
 fn dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
@@ -79,5 +79,22 @@ pub fn identity() -> Identity {
             let _ = write_private(&path, &STANDARD.encode(id.secret()));
             id
         }
+    }
+}
+
+fn last_server_path() -> Option<PathBuf> {
+    Some(dir()?.join("siste-server.txt"))
+}
+
+/// Serveren appen sist koblet til.
+pub fn last_server() -> Option<String> {
+    let s = std::fs::read_to_string(last_server_path()?).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+pub fn set_last_server(server: &str) {
+    if let Some(path) = last_server_path() {
+        let _ = write_private(&path, server);
     }
 }

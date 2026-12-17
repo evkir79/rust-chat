@@ -37,9 +37,9 @@ const fn cmd(
     }
 }
 
-pub const GROUPS: [&str; 6] = ["Chat", "Konto", "Rom", "Profil", "Moro", "Annet"];
+pub const GROUPS: [&str; 7] = ["Chat", "Konto", "Venner", "Rom", "Profil", "Moro", "Annet"];
 
-pub const ALL: [Cmd; 26] = [
+pub const ALL: [Cmd; 36] = [
     cmd(
         "/dm",
         "<navn>",
@@ -84,6 +84,41 @@ pub const ALL: [Cmd; 26] = [
     cmd("/nick", "<navn>", "bytt navn", "Profil"),
     cmd("/farge", "<farge>", "bytt farge på navnet ditt", "Profil"),
     cmd("/tema", "<navn>", "bytt farger på hele chatten", "Profil"),
+    cmd("/profil", "[navn]", "vis et profilkort", "Profil"),
+    cmd(
+        "/status",
+        "<tekst>",
+        "kort tekst under navnet ditt",
+        "Profil",
+    ),
+    cmd("/bio", "<tekst>", "om deg, på profilkortet", "Profil"),
+    cmd(
+        "/avatar",
+        "<emoji>",
+        "emoji i stedet for forbokstaven",
+        "Profil",
+    ),
+    cmd(
+        "/banner",
+        "<design>",
+        "solnedgang, hav, skog, neon, galakse …",
+        "Profil",
+    ),
+    cmd("/aksent", "<#hex>", "aksentfarge på profilkortet", "Profil"),
+    cmd(
+        "/effekt",
+        "<effekt>",
+        "stjerner, bobler, snø, konfetti",
+        "Profil",
+    ),
+    cmd("/venn", "", "vis vennene dine", "Venner"),
+    cmd(
+        "/venn",
+        "<navn>",
+        "send eller godta en venneforespørsel",
+        "Venner",
+    ),
+    cmd("/uvenn", "<navn>", "fjern en venn eller avslå", "Venner"),
     cmd("/roll", "[2d6]", "kast terninger", "Moro"),
     cmd("/flip", "", "kast mynt", "Moro"),
     cmd("/8ball", "<spørsmål>", "spør den magiske kula", "Moro"),
@@ -146,7 +181,7 @@ mod tests {
         assert_eq!(names, ["/nick", "/nøkkel"]);
         let names: Vec<_> = matching("/l").iter().map(|c| c.name).collect();
         assert_eq!(names, ["/logginn", "/loggut", "/liste"]);
-        assert_eq!(matching("/").len(), 23);
+        assert_eq!(matching("/").len(), 32);
         assert!(matching("/nick even").is_empty());
         assert!(matching("hei").is_empty());
     }

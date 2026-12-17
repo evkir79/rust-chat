@@ -6,10 +6,12 @@
 
 pub mod accounts;
 pub mod bot;
+pub mod config;
 pub mod e2e;
 pub mod games;
 mod history;
 pub mod hub;
+pub mod net;
 pub mod protocol;
 pub mod quic;
 mod session;

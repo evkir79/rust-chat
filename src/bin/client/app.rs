@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 use ratatui::style::Color;
 use rust_chat::e2e::{self, Identity};
-use rust_chat::protocol::{CANVAS_H, CANVAS_W, Conversation, Event, RoomInfo, Ttt, decode_image};
+use rust_chat::protocol::{
+    CANVAS_H, CANVAS_W, Conversation, Event, Friend, RoomInfo, Ttt, decode_image,
+};
 use rust_chat::{Profile, color_rgb};
 
 use crate::markup;
@@ -61,6 +63,13 @@ pub struct App {
     pub logged_in: Option<String>,
     /// DM-samtalene dine, nyeste først.
     pub conversations: Vec<Conversation>,
+    pub friends: Vec<Friend>,
+    /// Hvem som vil bli venn med deg.
+    pub incoming: Vec<String>,
+    /// Satt når brukeren ba om et profilkort eller vennelista, så bare svaret
+    /// vises og ikke oppdateringene serveren sender uoppfordret.
+    pub want_card: Option<String>,
+    pub want_friends: bool,
     /// `Some(navn)` når en DM-samtale er åpen i stedet for rommet.
     pub view: Option<String>,
     /// Meldingene i den åpne DM-samtalen.
@@ -177,6 +186,10 @@ impl App {
             last_typing_sent: None,
             logged_in: None,
             conversations: Vec::new(),
+            friends: Vec::new(),
+            incoming: Vec::new(),
+            want_card: None,
+            want_friends: false,
             view: None,
             dm_entries: Vec::new(),
             identity: Identity::new(),
@@ -397,6 +410,74 @@ impl App {
                     });
                 }
             }
+            Event::Card {
+                name,
+                card,
+                registered,
+                online,
+                ..
+            } => {
+                if self
+                    .want_card
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(&name))
+                {
+                    self.want_card = None;
+                    let avatar = if card.avatar.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", card.avatar)
+                    };
+                    let dot = if online { " ● pålogget" } else { "" };
+                    self.system(format!("── {avatar}{name}{dot} ──"));
+                    if !card.status.is_empty() {
+                        self.system(format!("Status: {}", card.status));
+                    }
+                    if !card.bio.is_empty() {
+                        self.system(card.bio);
+                    }
+                    if !card.banner.is_empty() || !card.effect.is_empty() {
+                        self.system(format!(
+                            "Banner: {} · effekt: {} (se det i skrivebordsappen)",
+                            or_dash(&card.banner),
+                            or_dash(&card.effect)
+                        ));
+                    }
+                    if !registered {
+                        self.system("Gjest uten konto.");
+                    }
+                }
+            }
+            Event::Friends {
+                friends,
+                incoming,
+                outgoing,
+            } => {
+                // En ny venneforespørsel piper.
+                effect.notify = live && incoming.iter().any(|n| !self.incoming.contains(n));
+                if std::mem::take(&mut self.want_friends) {
+                    let list: Vec<String> = friends
+                        .iter()
+                        .map(|f| format!("{}{}", f.name, if f.online { " ●" } else { "" }))
+                        .collect();
+                    if list.is_empty() {
+                        self.system("Ingen venner ennå. Legg til med /venn <navn>.");
+                    } else {
+                        self.system(format!("Venner: {}", list.join(", ")));
+                    }
+                    if !incoming.is_empty() {
+                        self.system(format!(
+                            "Vil bli venn med deg: {} (godta med /venn <navn>)",
+                            incoming.join(", ")
+                        ));
+                    }
+                    if !outgoing.is_empty() {
+                        self.system(format!("Venter på svar fra: {}", outgoing.join(", ")));
+                    }
+                }
+                self.friends = friends;
+                self.incoming = incoming;
+            }
             Event::Pixel { x, y, c } => {
                 if let Some(cell) = self.canvas.get_mut(y as usize * CANVAS_W + x as usize) {
                     *cell = c;
@@ -530,6 +611,10 @@ impl App {
             });
         }
     }
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.is_empty() { "–" } else { s }
 }
 
 #[cfg(test)]

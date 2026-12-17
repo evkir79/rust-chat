@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::broadcast;
 
-use crate::accounts::{Accounts, StoredDm};
+use crate::accounts::{Accounts, Befriend, StoredDm};
 use crate::bot::Bot;
 use crate::games;
 use crate::history::Store;
 use crate::protocol::{
-    CANVAS_H, CANVAS_W, Event, MAX_IMAGE_H, MAX_IMAGE_W, Profile, RoomInfo, Ttt, now,
+    BANNERS, CANVAS_H, CANVAS_W, Card, EFFECTS, Event, Friend, MAX_BIO, MAX_IMAGE_H, MAX_IMAGE_W,
+    MAX_STATUS, Profile, RoomInfo, Ttt, now, parse_accent,
 };
 use crate::{COLORS, color_index, color_names, color_rgb, validate_name, validate_room};
 
@@ -27,11 +28,15 @@ const HISTORY_LEN: usize = 100;
 pub const MAX_TEXT_LEN: usize = 1000;
 pub const LOBBY: &str = "lobby";
 
-const HELP: [&str; 9] = [
+const HELP: [&str; 13] = [
     "Kommandoer:",
     "  Chat    /msg <navn> <tekst> · /me <handling> · @claude <spørsmål>",
     "  Rom     /join <rom> · /rom · /liste",
-    "  Profil  /nick <navn> · /farge <farge>",
+    "  Konto   /registrer <navn> <passord> · /logginn · /loggut · /dm [navn]",
+    "  Venner  /venn [navn] legger til eller godtar · /uvenn <navn> fjerner",
+    "  Profil  /nick <navn> · /farge <farge> · /profil [navn] · /status <tekst>",
+    "          /bio <tekst> · /avatar <emoji> · /banner <design> · /aksent <#hex>",
+    "          /effekt <effekt>",
     "  Moro    /roll [2d6] · /flip · /8ball <spørsmål> · /ttt <navn>",
     "          /ttt <1-9> · /ttt slutt · /tøm",
     "  Annet   /hjelp",
@@ -128,6 +133,55 @@ impl State {
             .iter()
             .find(|(_, u)| u.profile.name.to_lowercase() == name)
             .map(|(id, _)| *id)
+    }
+
+    /// Er noen pålogget kontoen (små bokstaver)?
+    fn online(&self, account: &str) -> bool {
+        self.users
+            .values()
+            .any(|u| u.account.as_deref() == Some(account))
+    }
+
+    fn friends_event(&self, account: &str) -> Event {
+        let friends = self
+            .accounts
+            .friends(account)
+            .iter()
+            .filter_map(|f| self.accounts.get(f))
+            .map(|a| Friend {
+                name: a.name.clone(),
+                color: a.color.clone(),
+                online: self.online(&a.name.to_lowercase()),
+                status: a.card.status.clone(),
+                avatar: a.card.avatar.clone(),
+            })
+            .collect();
+        Event::Friends {
+            friends,
+            incoming: self.accounts.incoming(account),
+            outgoing: self.accounts.outgoing(account),
+        }
+    }
+
+    /// Profilkortet til en pålogget bruker eller en konto.
+    fn card_event(&self, name: &str) -> Option<Event> {
+        let user = self.find_user(name).map(|id| &self.users[&id]);
+        let account = match user {
+            Some(u) => u.account.as_deref().and_then(|a| self.accounts.get(a)),
+            None => self.accounts.get(name),
+        };
+        let (name, color) = match (user, account) {
+            (Some(u), _) => (u.profile.name.clone(), u.profile.color.clone()),
+            (None, Some(a)) => (a.name.clone(), a.color.clone()),
+            (None, None) => return None,
+        };
+        Some(Event::Card {
+            online: user.is_some(),
+            registered: account.is_some(),
+            card: account.map(|a| a.card.clone()).unwrap_or_default(),
+            name,
+            color,
+        })
     }
 
     fn canvas_string(&self, room: &str) -> String {
@@ -309,6 +363,20 @@ impl Hub {
         self.send(SERVER_ID, Target::Everyone, Event::Rooms { rooms });
     }
 
+    /// Sender vennelista på nytt til alle øktene på kontoen.
+    fn push_friends(&self, account: &str) {
+        let event = self.lock().friends_event(account);
+        self.send(SERVER_ID, Target::Account(account.into()), event);
+    }
+
+    /// Kontoen kom eller gikk (eller endret profil): vennene får oppdatert liste.
+    fn presence_changed(&self, account: &str) {
+        let friends = self.lock().accounts.friends(account);
+        for f in friends {
+            self.push_friends(&f);
+        }
+    }
+
     /// Registrerer en ny klient i lobbyen med et gjestenavn og en farge.
     pub fn join(&self) -> Client {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -474,6 +542,48 @@ impl Client {
             "loggut" | "logout" => self.logout(),
             "dm" if arg.is_empty() => self.conversations(),
             "dm" => self.open_dm(arg),
+            "venn" | "venner" | "friend" | "friends" if arg.is_empty() => self.friends(),
+            "venn" | "friend" => self.befriend(arg),
+            "uvenn" | "unfriend" => self.unfriend(arg),
+            "profil" | "profile" => self.show_card(arg),
+            "kort" => {
+                let st = self.hub.lock();
+                arg.split_whitespace()
+                    .take(50)
+                    .filter_map(|n| st.card_event(n))
+                    .collect()
+            }
+            "bio" => self.edit_card(arg, MAX_BIO, "Bio", |c, v| c.bio = v),
+            "status" => self.edit_card(arg, MAX_STATUS, "Status", |c, v| c.status = v),
+            "avatar" => {
+                if arg.chars().count() > 4 {
+                    return reply("Avataren må være én emoji eller opptil to bokstaver.");
+                }
+                self.edit_card(arg, 4, "Avatar", |c, v| c.avatar = v)
+            }
+            "banner" => {
+                if !arg.is_empty() && !BANNERS.contains(&arg) {
+                    return reply(format!("Velg et banner: {}", BANNERS.join(", ")));
+                }
+                self.edit_card(arg, 20, "Banner", |c, v| c.banner = v)
+            }
+            "effekt" | "effect" => {
+                if !arg.is_empty() && !EFFECTS.contains(&arg) {
+                    return reply(format!("Velg en effekt: {}", EFFECTS.join(", ")));
+                }
+                self.edit_card(arg, 20, "Effekt", |c, v| c.effect = v)
+            }
+            "aksent" | "accent" => {
+                let accent = if arg.is_empty() {
+                    Some(String::new())
+                } else {
+                    parse_accent(arg)
+                };
+                match accent {
+                    Some(a) => self.edit_card(&a, 7, "Aksentfarge", |c, v| c.accent = v),
+                    None => reply("Skriv en farge som #ff8800 eller et fargenavn."),
+                }
+            }
             "me" if arg.is_empty() => reply("Skriv /me <handling>, f.eks. /me danser"),
             "me" => self.action(arg.chars().take(MAX_TEXT_LEN).collect()),
             "roll" | "terning" => match games::roll(if arg.is_empty() { "1d6" } else { arg }) {
@@ -817,6 +927,8 @@ impl Client {
             );
         }
         self.hub.announce_room(&room);
+        let lower = new.to_lowercase();
+        self.hub.presence_changed(&lower);
         let mut out = vec![
             Event::LoggedIn {
                 name: new.clone(),
@@ -824,6 +936,11 @@ impl Client {
             },
             self.me_event(),
         ];
+        {
+            let st = self.hub.lock();
+            out.extend(st.card_event(&new));
+            out.push(st.friends_event(&lower));
+        }
         out.extend(self.conversations());
         if unread > 0 {
             out.push(system(format!(
@@ -850,11 +967,17 @@ impl Client {
             me.room.clone()
         };
         self.hub.announce_room(&room);
+        self.hub.presence_changed(&acc);
         vec![
             Event::LoggedOut,
             system(format!("Logget ut. Du er nå {guest}.")),
             self.me_event(),
             Event::Conversations { list: Vec::new() },
+            Event::Friends {
+                friends: Vec::new(),
+                incoming: Vec::new(),
+                outgoing: Vec::new(),
+            },
         ]
     }
 
@@ -900,6 +1023,116 @@ impl Client {
         let mut out = vec![Event::Dms { with, events }];
         out.extend(self.conversations());
         out
+    }
+
+    // ── Venner og profilkort ───────────────────────────────────────
+
+    fn friends(&mut self) -> Vec<Event> {
+        let Some(acc) = &self.account else {
+            return reply("Logg inn for å ha venner: /registrer <navn> <passord>");
+        };
+        vec![self.hub.lock().friends_event(acc)]
+    }
+
+    fn befriend(&mut self, name: &str) -> Vec<Event> {
+        let Some(me) = self.account.clone() else {
+            return reply("Logg inn for å legge til venner: /registrer <navn> <passord>");
+        };
+        let name = name.trim().trim_start_matches('@');
+        let (result, other) = {
+            let mut st = self.hub.lock();
+            let Some(other) = st.accounts.get(name).map(|a| a.name.clone()) else {
+                drop(st);
+                return reply(format!(
+                    "{name} har ingen konto. Bare registrerte brukere kan bli venner."
+                ));
+            };
+            if other.eq_ignore_ascii_case(&me) {
+                return reply("Du er allerede din egen beste venn. 🙂");
+            }
+            (st.accounts.befriend(&me, &other), other)
+        };
+        let lower = other.to_lowercase();
+        let my_name = self.profile().name;
+        let text = match result {
+            Befriend::Requested => {
+                self.hub.send(
+                    SERVER_ID,
+                    Target::Account(lower.clone()),
+                    system(format!(
+                        "{my_name} vil bli venn med deg. Godta med /venn {my_name}."
+                    )),
+                );
+                format!("Venneforespørsel sendt til {other}.")
+            }
+            Befriend::Accepted => {
+                self.hub.send(
+                    SERVER_ID,
+                    Target::Account(lower.clone()),
+                    system(format!("{my_name} godtok venneforespørselen din! 🎉")),
+                );
+                format!("Du og {other} er nå venner! 🎉")
+            }
+            Befriend::AlreadyFriends => return reply(format!("Du og {other} er allerede venner.")),
+            Befriend::AlreadyRequested => {
+                return reply(format!("Du har allerede spurt {other}."));
+            }
+        };
+        self.hub.push_friends(&lower);
+        self.hub.push_friends(&me);
+        reply(text)
+    }
+
+    fn unfriend(&mut self, name: &str) -> Vec<Event> {
+        let Some(me) = self.account.clone() else {
+            return reply("Du er ikke logget inn.");
+        };
+        let name = name.trim().trim_start_matches('@');
+        let (removed, other) = {
+            let mut st = self.hub.lock();
+            let other = st.accounts.display(name);
+            (st.accounts.unfriend(&me, name), other)
+        };
+        if !removed {
+            return reply(format!("Du og {other} er ikke venner."));
+        }
+        self.hub.push_friends(&other.to_lowercase());
+        self.hub.push_friends(&me);
+        reply(format!("{other} er fjernet fra vennelista."))
+    }
+
+    fn show_card(&mut self, name: &str) -> Vec<Event> {
+        let name = name.trim().trim_start_matches('@');
+        let me = self.profile().name;
+        let name = if name.is_empty() { me.as_str() } else { name };
+        match self.hub.lock().card_event(name) {
+            Some(card) => vec![card],
+            None => reply(format!("Fant ingen som heter {name}.")),
+        }
+    }
+
+    /// Endrer ett felt på profilkortet. Tom verdi tilbakestiller feltet.
+    fn edit_card(
+        &mut self,
+        value: &str,
+        max: usize,
+        what: &str,
+        edit: impl FnOnce(&mut Card, String),
+    ) -> Vec<Event> {
+        let Some(acc) = self.account.clone() else {
+            return reply("Logg inn for å lage en profil: /registrer <navn> <passord>");
+        };
+        let value: String = value.trim().chars().take(max).collect();
+        let event = {
+            let mut st = self.hub.lock();
+            st.accounts.edit_card(&acc, |c| edit(c, value));
+            st.card_event(&acc)
+        };
+        if let Some(event) = event {
+            self.hub.send(SERVER_ID, Target::Everyone, event);
+        }
+        self.hub.presence_changed(&acc);
+        reply(format!("{what} er oppdatert."))
     }
 
     fn set_key(&mut self, key: &str) -> Vec<Event> {
@@ -1159,6 +1392,9 @@ impl Drop for Client {
                 system(format!("{} forlot chatten", u.profile.name)),
             );
             self.hub.announce_room(&u.room);
+            if let Some(acc) = u.account {
+                self.hub.presence_changed(&acc);
+            }
         }
     }
 }
@@ -1252,6 +1488,60 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn friends_and_profile_cards() {
+        let hub = Hub::new();
+        let mut even = hub.join();
+        let mut kari = hub.join();
+        even.input("/registrer Even hemmelig1");
+        kari.input("/registrer Kari hemmelig2");
+        let mut gjest = hub.join();
+        assert!(texts(&gjest.input("/venn even"))[0].contains("Logg inn"));
+
+        // Forespørsel, så godkjenning fra andre siden.
+        assert!(texts(&even.input("/venn kari"))[0].contains("sendt"));
+        while let Some((_, e)) = kari.try_recv() {
+            if let Event::Friends { incoming, .. } = e {
+                assert_eq!(incoming, ["Even"]);
+            }
+        }
+        assert!(texts(&kari.input("/venn @Even"))[0].contains("venner"));
+        let Some(Event::Friends { friends, .. }) = even.input("/venn").pop() else {
+            panic!()
+        };
+        assert_eq!(friends[0].name, "Kari");
+        assert!(friends[0].online);
+
+        // Profilkortet endres og sendes til alle.
+        even.input("/banner galakse");
+        even.input("/aksent oransje");
+        assert!(texts(&even.input("/banner tull"))[0].contains("Velg"));
+        let mut got = None;
+        while let Some((_, e)) = gjest.try_recv() {
+            if let Event::Card { card, .. } = e {
+                got = Some(card);
+            }
+        }
+        let card = got.expect("gjesten fikk ikke kortet");
+        assert_eq!(
+            (card.banner.as_str(), card.accent.as_str()),
+            ("galakse", "#f77648")
+        );
+        let cards = gjest.input("/kort even kari ingen");
+        assert_eq!(cards.len(), 2);
+
+        // Når Kari går, ser Even at hun er frakoblet.
+        drop(kari);
+        let mut offline = false;
+        while let Some((_, e)) = even.try_recv() {
+            if let Event::Friends { friends, .. } = e {
+                offline = friends.first().is_some_and(|f| !f.online);
+            }
+        }
+        assert!(offline);
+        assert!(texts(&even.input("/uvenn kari"))[0].contains("fjernet"));
     }
 
     #[tokio::test]

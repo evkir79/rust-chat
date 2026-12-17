@@ -49,7 +49,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Systembiblioteker for skrivebordsappen (egui)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - run: cargo build --release --locked --workspace --target ${{ matrix.target }}
       - name: Last opp til releasen
         shell: bash
         env:
@@ -59,4 +62,9 @@ jobs:
           dir=target/${{ matrix.target }}/release
           cp "$dir/client${{ matrix.ext }}"    "dist/rust-chat-client-${{ matrix.suffix }}${{ matrix.ext }}"
           cp "$dir/rust-chat${{ matrix.ext }}" "dist/rust-chat-server-${{ matrix.suffix }}${{ matrix.ext }}"
+          cp "$dir/rust-chat-app${{ matrix.ext }}" "dist/rust-chat-app-${{ matrix.suffix }}${{ matrix.ext }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            ./scripts/macos-app.sh
+            ditto -c -k --keepParent "target/Rust Chat.app" "dist/Rust-Chat-${{ matrix.suffix }}.zip"
+          fi
           gh release upload "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --clobber

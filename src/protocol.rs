@@ -21,6 +21,60 @@ pub struct Profile {
     pub color: String,
 }
 
+/// Bannerdesignene man kan velge til profilkortet (`/banner`).
+pub const BANNERS: [&str; 10] = [
+    "solnedgang",
+    "hav",
+    "skog",
+    "neon",
+    "galakse",
+    "lava",
+    "is",
+    "natt",
+    "fersken",
+    "ren",
+];
+
+/// Animerte effekter på profilkortet (`/effekt`).
+pub const EFFECTS: [&str; 5] = ["ingen", "stjerner", "bobler", "snø", "konfetti"];
+
+pub const MAX_BIO: usize = 190;
+pub const MAX_STATUS: usize = 60;
+
+/// Profilkortet en bruker designer selv. Tomme felt betyr standard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    #[serde(default)]
+    pub bio: String,
+    /// Kort tekst under navnet, f.eks. «spiller sjakk».
+    #[serde(default)]
+    pub status: String,
+    /// En emoji eller to bokstaver i stedet for forbokstaven.
+    #[serde(default)]
+    pub avatar: String,
+    /// Et av [`BANNERS`].
+    #[serde(default)]
+    pub banner: String,
+    /// Aksentfarge som `#rrggbb`.
+    #[serde(default)]
+    pub accent: String,
+    /// En av [`EFFECTS`].
+    #[serde(default)]
+    pub effect: String,
+}
+
+/// En venn i vennelista.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friend {
+    pub name: String,
+    pub color: String,
+    pub online: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub avatar: String,
+}
+
 /// Et rom i romlista.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomInfo {
@@ -129,11 +183,37 @@ pub enum Event {
         with: String,
         events: Vec<Event>,
     },
+    /// En brukers profilkort. Svar på `/kort` og `/profil`, og sendes til alle
+    /// når noen endrer sitt. `registered` er usann for gjester.
+    Card {
+        name: String,
+        color: String,
+        card: Card,
+        registered: bool,
+        online: bool,
+    },
+    /// Vennelista di: venner, forespørsler til deg og forespørsler du har sendt.
+    Friends {
+        friends: Vec<Friend>,
+        incoming: Vec<String>,
+        outgoing: Vec<String>,
+    },
     /// Svar på `/pubkey`: en brukers offentlige nøkkel for ende-til-ende-kryptering.
     Key {
         name: String,
         key: String,
     },
+}
+
+/// Gjør `#rrggbb`, `rrggbb` eller et fargenavn fra [`crate::COLORS`] om til `#rrggbb`.
+pub fn parse_accent(input: &str) -> Option<String> {
+    let input = input.trim();
+    if let Some(rgb) = crate::color_rgb(input) {
+        return Some(format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
+    }
+    let hex = input.strip_prefix('#').unwrap_or(input);
+    (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("#{}", hex.to_lowercase()))
 }
 
 /// Sekunder siden 1970, brukt som tidsstempel.

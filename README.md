@@ -1,6 +1,8 @@
 # rust-chat
 
-En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen terminalklient laget med [ratatui](https://ratatui.rs). Rom, private meldinger med ende-til-ende-kryptering, spill, felles tegnebrett, bildedeling og en Claude-bot, alt i terminalen. Over TCP og QUIC (UDP), og testet med 1000 samtidige klienter.
+En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen **skrivebordsapp** laget med [egui](https://github.com/emilk/egui) og en terminalklient laget med [ratatui](https://ratatui.rs). Venner, egne profilkort, rom, private meldinger med ende-til-ende-kryptering, spill, felles tegnebrett, bildedeling og en Claude-bot. Over TCP og QUIC (UDP), og testet med 1000 samtidige klienter. Ingen HTML, ingen nettleser: alt er Rust.
+
+![Skrivebordsappen med et profilkort åpent](docs/app-profilkort.png)
 
 ```
                ██████╗ ██╗   ██╗███████╗████████╗     ██████╗██╗  ██╗ █████╗ ████████╗
@@ -26,8 +28,28 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
  Enter send  Tab fullfør  PgUp/PgDn rull  /hjelp  Esc avslutt         🔔 1 ● 127.0.0.1:8080
 ```
 
+## Skrivebordsappen
+
+En egen app i stedet for en nettside: et vindu tegnet med GPU via egui, i ren Rust. Den kobler til samme server som terminalklienten.
+
+- **Venner**: send og godta venneforespørsler, se hvem som er pålogget, og start en samtale med ett klikk
+- **Profilkort du designer selv**: banner (solnedgang, hav, skog, neon, galakse, lava, is, natt, fersken, ren), animert effekt (stjerner, bobler, snø, konfetti), egen aksentfarge, avatar-emoji, status og bio, med forhåndsvisning mens du redigerer
+- **Discord-lignende oppsett**: hjem med venner og DM-er, kanaler, medlemsliste, og profilkortet til den du snakker med ved siden av samtalen
+- **Rask og lett**: tegner bare når noe skjer, og bruker rundt 0,4 % CPU og 100 MB minne når den står i ro (Discord bruker gjerne flere hundre MB). Nettverket går i en egen tokio-tråd, så vinduet aldri venter på serveren
+- **Kobler til igjen av seg selv**, husker innloggingen (den samme som terminalklienten), og spretter i Docken ved nevninger og DM-er
+
+```bash
+cargo run -p rust-chat-app --release      # kjør appen
+scripts/macos-app.sh --installer          # lag «Rust Chat.app» med ikon og legg den i ~/Applications
+```
+
+| Venner | Rediger profil |
+|---|---|
+| ![Venner](docs/app-venner.png) | ![Profilredigering](docs/app-profil.png) |
+
 ## Funksjoner
 
+- **Venner og profilkort** (se over), også fra terminalen: `/venn kari`, `/profil kari`, `/banner galakse`
 - **Animert oppstart**: logoen tegnes inn med en fargeovergang, og fem temaer kan byttes med `/tema` (rust, synthwave, matrix, nord, sol)
 - **Rom**: `/join spill`, romliste i sidepanelet (klikk for å bytte), historikk per rom som lagres på disk
 - **@nevninger**: linjen lyser opp, terminalen piper og vinduets tittel viser antall uleste
@@ -44,7 +66,7 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
 
 ## Last ned (uten Rust)
 
-Ferdige programmer for Windows, Mac og Linux ligger under [Releases](https://github.com/evkir79/rust-chat/releases/latest).
+Ferdige programmer for Windows, Mac og Linux ligger under [Releases](https://github.com/evkir79/rust-chat/releases/latest). Skrivebordsappen heter `rust-chat-app-*` (på Mac også `Rust-Chat-macos-arm64.zip` med en ferdig `.app`), terminalklienten `rust-chat-client-*`.
 
 ### Windows
 
@@ -118,6 +140,11 @@ git tag v0.2.0 && git push origin v0.2.0
 | `/logginn <navn> <passord>` | Logg inn (klienten husker det) |
 | `/loggut` | Logg ut og glem innloggingen |
 | `/dm [navn]` | Vis samtalene dine, eller åpne én (Esc lukker) |
+| `/venn [navn]` | Vis vennene dine, eller send/godta en venneforespørsel |
+| `/uvenn <navn>` | Fjern en venn, avslå eller angre en forespørsel |
+| `/profil [navn]` | Vis et profilkort |
+| `/status`, `/bio`, `/avatar` | Status, «om meg» og avatar-emoji på profilkortet (tom verdi nullstiller) |
+| `/banner <design>`, `/effekt <effekt>`, `/aksent <#hex>` | Design på profilkortet |
 | `/emsg <navn> <tekst>` | Ende-til-ende-kryptert privat melding (terminalklienten) |
 | `/nøkkel` | Viser fingeravtrykk av krypteringsnøklene, så dere kan sjekke dem |
 | `/me <handling>` | `✦ even danser` |
@@ -161,7 +188,7 @@ To optimaliseringer gjorde dette mulig. Uten dem stoppet det ved rundt 220 000 l
 ## Test
 
 ```bash
-cargo test
+cargo test --workspace
 ```
 
 ## Arkitektur
@@ -172,6 +199,9 @@ cargo test
 - `src/history.rs`: historikk på disk som JSON-linjer, komprimert ved oppstart.
 - `src/games.rs`, `src/e2e.rs`, `src/bot.rs`: spill, kryptering og Claude-boten.
 - `src/tcp.rs` og `src/quic.rs`: transportene (QUIC med quinn og rustls/ring).
+- `src/accounts.rs`: kontoer (argon2id), innloggingsnøkler, lagrede DM-er, venner og profilkort, lagret som JSON.
+- `src/net.rs` og `src/config.rs`: tilkobling (TCP, så QUIC) og lagret innlogging, delt mellom appen og terminalklienten.
+- `app/`: skrivebordsappen, en egen pakke i workspacet så serveren slipper GUI-avhengighetene. `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer, `state.rs` bygger tilstanden fra hendelsene, `app.rs` tegner vinduet, `card.rs` tegner profilkort med fargeoverganger og partikkeleffekter, `messages.rs` meldingslista og `icon.rs` appikonet (piksel for piksel, ingen bildefiler).
 - `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden, `ui.rs` tegner, `markup.rs` tar seg av markdown, emoji og linjebryting, `theme.rs` har temaene, og `main.rs` kobler til og kjører hendelsesløkka (nettverk, tastatur og mus, animasjonstikk).
 - `src/bin/loadtest.rs`: lasttesten.
 
@@ -183,5 +213,7 @@ cargo test
 - [x] Spill, tegnebrett, bilder, temaer og animert oppstart
 - [x] Claude-bot
 - [x] Spamgrense og lasttest med 1000 klienter
+- [x] Innlogging med passord (`argon2`) og lagrede DM-er
+- [x] Skrivebordsapp med venner og egne profilkort
 - [ ] SSH-tilgang (`ssh chat.example.no`) uten nedlasting
-- [ ] Innlogging med passord (`argon2`), graceful shutdown, Docker
+- [ ] Graceful shutdown, Docker

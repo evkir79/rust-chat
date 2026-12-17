@@ -1,6 +1,6 @@
 [package]
 name = "rust-chat"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 default-run = "rust-chat"
 
@@ -23,3 +23,11 @@ sha2 = "0.11.3"
 tokio = { version = "1.54.2", features = ["full"] }
 unicode-width = "0.2.3"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+# Skrivebordsappen er en egen pakke, så serveren slipper å bygge GUI-biblioteker.
+[workspace]
+members = [".", "app"]
+
+[profile.release]
+lto = "thin"
+strip = true

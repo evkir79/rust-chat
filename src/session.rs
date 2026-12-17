@@ -194,7 +194,13 @@ async fn write<W: AsyncWrite + Unpin>(
 /// Hvilke av klientens egne hendelser den ikke skal få tilbake.
 /// JSON-klienten får egne meldinger (med tidsstempel) fra serveren,
 /// mens `nc` og gamle klienter viser det brukeren skrev selv.
+///
+/// Profilkort og vennelister som kommer uoppfordret (noen endret profilen sin
+/// eller logget inn) er bare til for appene, ikke for tekstklienter.
 fn skip_own(mode: Mode, own: bool, event: &Event) -> bool {
+    if mode != Mode::Json && matches!(event, Event::Card { .. } | Event::Friends { .. }) {
+        return true;
+    }
     own && match event {
         // Du får ditt eget svar («Du heter nå …») direkte fra kommandoen.
         Event::Typing { .. } | Event::System { .. } => true,
@@ -255,6 +261,69 @@ fn plain(event: &Event) -> Vec<String> {
             out.extend(ansi_image(*w, *h, data));
             out
         }
+        Event::Card { .. } | Event::Friends { .. } => social_lines(event)
+            .into_iter()
+            .map(|l| format!("{DIM}* {l}{RESET}"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Profilkort og venneliste som tekstlinjer, for nc og gamle klienter.
+fn social_lines(event: &Event) -> Vec<String> {
+    match event {
+        Event::Card {
+            name,
+            card,
+            registered,
+            online,
+            ..
+        } => {
+            let mut out = vec![format!(
+                "── {}{name}{} ──",
+                if card.avatar.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} ", card.avatar)
+                },
+                if *online { " (pålogget)" } else { "" }
+            )];
+            if !card.status.is_empty() {
+                out.push(format!("Status: {}", card.status));
+            }
+            if !card.bio.is_empty() {
+                out.push(card.bio.clone());
+            }
+            if !registered {
+                out.push("Gjest uten konto.".into());
+            }
+            out
+        }
+        Event::Friends {
+            friends,
+            incoming,
+            outgoing,
+        } => {
+            let list: Vec<String> = friends
+                .iter()
+                .map(|f| format!("{}{}", f.name, if f.online { " ●" } else { "" }))
+                .collect();
+            let mut out = vec![if list.is_empty() {
+                "Ingen venner ennå. Legg til med /venn <navn>.".into()
+            } else {
+                format!("Venner: {}", list.join(", "))
+            }];
+            if !incoming.is_empty() {
+                out.push(format!(
+                    "Vil bli venn med deg: {} (godta med /venn <navn>)",
+                    incoming.join(", ")
+                ));
+            }
+            if !outgoing.is_empty() {
+                out.push(format!("Venter på svar fra: {}", outgoing.join(", ")));
+            }
+            out
+        }
         _ => Vec::new(),
     }
 }
@@ -292,6 +361,10 @@ fn legacy(event: &Event) -> Vec<String> {
             "SYS\t{} delte et bilde (oppdater klienten for å se det)",
             from.name
         )],
+        Event::Card { .. } | Event::Friends { .. } => social_lines(event)
+            .into_iter()
+            .map(|l| format!("SYS\t{l}"))
+            .collect(),
         _ => Vec::new(),
     }
 }

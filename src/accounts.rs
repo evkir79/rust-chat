@@ -7,7 +7,7 @@
 //! - DM-er mellom to kontoer lagres som JSON-linjer, så de overlever omstart og
 //!   kan leveres til noen som ikke var pålogget.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::Conversation;
+use crate::protocol::{Card, Conversation};
 
 pub const MIN_PASSWORD: usize = 6;
 pub const MAX_PASSWORD: usize = 128;
@@ -65,6 +65,26 @@ pub struct Account {
     /// Tidspunktet du sist leste samtalen med hver person.
     #[serde(default)]
     last_read: BTreeMap<String, i64>,
+    /// Profilkortet brukeren har designet.
+    #[serde(default)]
+    pub card: Card,
+    /// Venner (navn med små bokstaver).
+    #[serde(default)]
+    friends: BTreeSet<String>,
+    /// Hvem som har spurt om å bli venn (navn med små bokstaver).
+    #[serde(default)]
+    requests: BTreeSet<String>,
+}
+
+/// Hva som skjedde da noen trykket «legg til venn».
+#[derive(Debug, PartialEq, Eq)]
+pub enum Befriend {
+    /// En forespørsel er sendt.
+    Requested,
+    /// Den andre hadde allerede spurt, så nå er dere venner.
+    Accepted,
+    AlreadyFriends,
+    AlreadyRequested,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +180,9 @@ impl Accounts {
                 tokens: Vec::new(),
                 key: None,
                 last_read: BTreeMap::new(),
+                card: Card::default(),
+                friends: BTreeSet::new(),
+                requests: BTreeSet::new(),
             },
         );
         self.new_token(name)
@@ -209,6 +232,96 @@ impl Accounts {
             a.key = Some(pubkey.into());
             self.save();
         }
+    }
+
+    /// Endrer profilkortet og lagrer.
+    pub fn edit_card(&mut self, name: &str, edit: impl FnOnce(&mut Card)) -> Option<Card> {
+        let a = self.users.get_mut(&key(name))?;
+        edit(&mut a.card);
+        let card = a.card.clone();
+        self.save();
+        Some(card)
+    }
+
+    /// `me` vil bli venn med `other`. Begge må ha konto.
+    pub fn befriend(&mut self, me: &str, other: &str) -> Befriend {
+        let (me, other) = (key(me), key(other));
+        let Some(mine) = self.users.get(&me) else {
+            return Befriend::AlreadyRequested;
+        };
+        if mine.friends.contains(&other) {
+            return Befriend::AlreadyFriends;
+        }
+        let result = if mine.requests.contains(&other) {
+            for (a, b) in [(&me, &other), (&other, &me)] {
+                if let Some(acc) = self.users.get_mut(a) {
+                    acc.requests.remove(b);
+                    acc.friends.insert(b.clone());
+                }
+            }
+            Befriend::Accepted
+        } else {
+            let inserted = self
+                .users
+                .get_mut(&other)
+                .is_some_and(|acc| acc.requests.insert(me.clone()));
+            if !inserted {
+                return Befriend::AlreadyRequested;
+            }
+            Befriend::Requested
+        };
+        self.save();
+        result
+    }
+
+    /// Fjerner vennskap og forespørsler begge veier. Sann hvis noe ble fjernet.
+    pub fn unfriend(&mut self, me: &str, other: &str) -> bool {
+        let (me, other) = (key(me), key(other));
+        let mut changed = false;
+        for (a, b) in [(&me, &other), (&other, &me)] {
+            if let Some(acc) = self.users.get_mut(a) {
+                changed |= acc.friends.remove(b);
+                changed |= acc.requests.remove(b);
+            }
+        }
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Vennene til `name` (små bokstaver).
+    pub fn friends(&self, name: &str) -> Vec<String> {
+        self.get(name)
+            .map(|a| a.friends.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn are_friends(&self, a: &str, b: &str) -> bool {
+        self.get(a).is_some_and(|acc| acc.friends.contains(&key(b)))
+    }
+
+    /// Forespørsler til `name`, som visningsnavn.
+    pub fn incoming(&self, name: &str) -> Vec<String> {
+        self.get(name)
+            .map(|a| a.requests.iter().map(|r| self.display(r)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Forespørsler `name` har sendt, som visningsnavn.
+    pub fn outgoing(&self, name: &str) -> Vec<String> {
+        let me = key(name);
+        self.users
+            .values()
+            .filter(|a| a.requests.contains(&me))
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    /// Navnet slik brukeren skrev det.
+    pub fn display(&self, name: &str) -> String {
+        self.get(name)
+            .map_or_else(|| name.to_string(), |a| a.name.clone())
     }
 
     pub fn add_dm(&mut self, dm: StoredDm) {
@@ -295,6 +408,28 @@ mod tests {
         assert_eq!(acc.by_token(&token).unwrap().name, "Even");
         acc.remove_token("even", &token);
         assert!(acc.by_token(&token).is_none());
+    }
+
+    #[test]
+    fn friends_and_requests() {
+        let mut acc = Accounts::in_memory();
+        acc.register("Even", String::new(), "blå");
+        acc.register("Kari", String::new(), "rosa");
+        assert_eq!(acc.befriend("even", "kari"), Befriend::Requested);
+        assert_eq!(acc.befriend("even", "kari"), Befriend::AlreadyRequested);
+        assert_eq!(acc.incoming("kari"), ["Even"]);
+        assert_eq!(acc.outgoing("even"), ["Kari"]);
+        assert_eq!(acc.befriend("KARI", "even"), Befriend::Accepted);
+        assert!(acc.are_friends("even", "kari") && acc.are_friends("kari", "even"));
+        assert!(acc.incoming("kari").is_empty());
+        assert_eq!(acc.befriend("even", "kari"), Befriend::AlreadyFriends);
+        assert!(acc.unfriend("kari", "even"));
+        assert!(!acc.are_friends("even", "kari"));
+        assert!(!acc.unfriend("kari", "even"));
+
+        let card = acc.edit_card("even", |c| c.bio = "hei".into()).unwrap();
+        assert_eq!(card.bio, "hei");
+        assert!(acc.edit_card("ingen", |_| ()).is_none());
     }
 
     #[test]
