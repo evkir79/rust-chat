@@ -1,3 +1,5 @@
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+
 use rust_chat::{Hub, LOGO, tcp};
 use tokio::net::TcpListener;
 
@@ -17,12 +19,42 @@ fn print_logo() {
     println!();
 }
 
+/// Finner maskinens adresse på det lokale nettverket (f.eks. 192.168.x.x).
+/// `connect` på en UDP-socket sender ingenting; den bare velger nettverkskort.
+fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Skriver hvordan man kobler til, med adresser man faktisk kan koble til.
+fn print_connect_hints(bound: SocketAddr) {
+    let port = bound.port();
+    let local = if bound.ip().is_unspecified() {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        bound.ip()
+    };
+    println!("Chat-server lytter på {bound}");
+    println!(
+        "Koble til herfra:  cargo run --bin client {local}:{port}   (eller: nc {local} {port})"
+    );
+    if bound.ip().is_unspecified() {
+        if let Some(ip) = lan_ip() {
+            println!("Fra andre maskiner: rust-chat-client {ip}:{port}   (eller: nc {ip} {port})");
+        }
+    } else if bound.ip().is_loopback() {
+        println!(
+            "Bare denne maskinen kan koble til. Start med CHAT_ADDR=0.0.0.0:{port} for å slippe inn andre."
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("CHAT_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(&addr).await?;
     print_logo();
-    println!("Chat-server lytter på {addr}");
-    println!("Koble til med: cargo run --bin client   (eller: nc {addr})");
+    print_connect_hints(listener.local_addr()?);
     tcp::run(listener, Hub::new()).await
 }
