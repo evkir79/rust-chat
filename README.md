@@ -2,7 +2,7 @@
 
 En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen **skrivebordsapp** laget med [egui](https://github.com/emilk/egui) og en terminalklient laget med [ratatui](https://ratatui.rs). Venner, egne profilkort, rom, private meldinger med ende-til-ende-kryptering, spill, felles tegnebrett, bildedeling og en Claude-bot. Over TCP og QUIC (UDP), og testet med 1000 samtidige klienter. Ingen HTML, ingen nettleser: alt er Rust.
 
-![Skrivebordsappen med et profilkort åpent](docs/app-profilkort.png)
+![Skrivebordsappen i «terminal-noir» med et profilkort åpent](docs/app-profilkort.png)
 
 ```
                ██████╗ ██╗   ██╗███████╗████████╗     ██████╗██╗  ██╗ █████╗ ████████╗
@@ -32,10 +32,14 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
 
 En egen app i stedet for en nettside: et vindu tegnet med GPU via egui, i ren Rust. Den kobler til samme server som terminalklienten.
 
+Appen har sitt eget uttrykk, «terminal-noir»: fosfortekst på nesten svart bakgrunn, som en gammel terminalskjerm, men med alt du venter av en moderne chat.
+
+- **Fosforskjerm**: skrivemaskinfont overalt, rammer med tittelen i kanten, svake CRT-skannlinjer og glød. Velg mellom rav, grønn og is (blå) fosfor, og slå CRT-effekten av og på. Valgene lagres
+- **Logg som i en terminal-IRC**: klokkeslett, navn i en egen kolonne og teksten. Nevninger vises invertert, og nye meldinger skrives inn tegn for tegn
+- **Kommandopalett (Ctrl+K)**: hopp til rom (`#`), personer (`@`) eller handlinger (`>`), eller lag et nytt rom. Ctrl+P åpner profilen og Ctrl+F vennene
 - **Venner**: send og godta venneforespørsler, se hvem som er pålogget, og start en samtale med ett klikk
-- **Profilkort du designer selv**: banner (solnedgang, hav, skog, neon, galakse, lava, is, natt, fersken, ren), animert effekt (stjerner, bobler, snø, konfetti), egen aksentfarge, avatar-emoji, status og bio, med forhåndsvisning mens du redigerer
-- **Discord-lignende oppsett**: hjem med venner og DM-er, kanaler, medlemsliste, og profilkortet til den du snakker med ved siden av samtalen
-- **Rask og lett**: tegner bare når noe skjer, og bruker rundt 0,4 % CPU og 100 MB minne når den står i ro (Discord bruker gjerne flere hundre MB). Nettverket går i en egen tokio-tråd, så vinduet aldri venter på serveren
+- **Profilkort du designer selv**: banner tegnet med skyggetegn (solnedgang, hav, skog, neon, galakse, lava, is, natt, fersken, ren), animert ASCII-effekt (stjerner, bobler, snø, konfetti), egen aksentfarge, avatar, status og bio, med forhåndsvisning mens du redigerer
+- **Rask og lett**: tegner bare når noe skjer, og bruker rundt 0 % CPU og 40 MB minne når den står i ro, også med CRT-effekten på (Discord bruker gjerne flere hundre MB). Nettverket går i en egen tokio-tråd, så vinduet aldri venter på serveren
 - **Kobler til igjen av seg selv**, husker innloggingen (den samme som terminalklienten), og spretter i Docken ved nevninger og DM-er
 
 ```bash
@@ -43,8 +47,12 @@ cargo run -p rust-chat-app --release      # kjør appen
 scripts/macos-app.sh --installer          # lag «Rust Chat.app» med ikon og legg den i ~/Applications
 ```
 
-| Venner | Rediger profil |
+| Rom | Innlogging |
 |---|---|
+| ![Hovedvinduet med #lobby](docs/app-hovedvindu.png) | ![Innlogging som en oppstart](docs/app-innlogging.png) |
+| **Kommandopalett (Ctrl+K)** | **Grønn fosfor og DM** |
+| ![Kommandopaletten](docs/app-palett.png) | ![DM med profilkort, grønn fosfor](docs/app-gronn.png) |
+| **Venner** | **Rediger profil** |
 | ![Venner](docs/app-venner.png) | ![Profilredigering](docs/app-profil.png) |
 
 ## Funksjoner
@@ -201,7 +209,7 @@ cargo test --workspace
 - `src/tcp.rs` og `src/quic.rs`: transportene (QUIC med quinn og rustls/ring).
 - `src/accounts.rs`: kontoer (argon2id), innloggingsnøkler, lagrede DM-er, venner og profilkort, lagret som JSON.
 - `src/net.rs` og `src/config.rs`: tilkobling (TCP, så QUIC) og lagret innlogging, delt mellom appen og terminalklienten.
-- `app/`: skrivebordsappen, en egen pakke i workspacet så serveren slipper GUI-avhengighetene. `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer, `state.rs` bygger tilstanden fra hendelsene, `app.rs` tegner vinduet, `card.rs` tegner profilkort med fargeoverganger og partikkeleffekter, `messages.rs` meldingslista og `icon.rs` appikonet (piksel for piksel, ingen bildefiler).
+- `app/`: skrivebordsappen, en egen pakke i workspacet så serveren slipper GUI-avhengighetene. `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer, `state.rs` bygger tilstanden fra hendelsene, `theme.rs` har fosforpalettene, rammene og CRT-laget, `app.rs` tegner vinduet og kommandopaletten, `card.rs` tegner profilkort med bannere av skyggetegn og ASCII-effekter, `messages.rs` loggen med skrivemaskineffekt og `icon.rs` appikonet (piksel for piksel, ingen bildefiler).
 - `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden, `ui.rs` tegner, `markup.rs` tar seg av markdown, emoji og linjebryting, `theme.rs` har temaene, og `main.rs` kobler til og kjører hendelsesløkka (nettverk, tastatur og mus, animasjonstikk).
 - `src/bin/loadtest.rs`: lasttesten.
 
@@ -215,5 +223,6 @@ cargo test --workspace
 - [x] Spamgrense og lasttest med 1000 klienter
 - [x] Innlogging med passord (`argon2`) og lagrede DM-er
 - [x] Skrivebordsapp med venner og egne profilkort
+- [x] Eget visuelt uttrykk i appen («terminal-noir») med kommandopalett
 - [ ] SSH-tilgang (`ssh chat.example.no`) uten nedlasting
 - [ ] Graceful shutdown, Docker

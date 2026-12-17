@@ -849,7 +849,15 @@ impl ChatApp {
                 bottom: 8,
             }))
             .show(ui, |ui| {
-                let users = self.chat.users.clone();
+                // Samme bruker kan være pålogget fra flere klienter: vis navnet én gang.
+                let mut seen = std::collections::HashSet::new();
+                let users: Vec<_> = self
+                    .chat
+                    .users
+                    .iter()
+                    .filter(|u| seen.insert(lower(&u.name)))
+                    .cloned()
+                    .collect();
                 let mut open = None;
                 let n = users.len().to_string();
                 boxed(ui, "her nå", &n, false, |ui| {
@@ -957,7 +965,11 @@ impl ChatApp {
             ),
             _ => (
                 format!("#{}", self.chat.room),
-                format!("{} her", self.chat.users.len()),
+                format!("{} her", {
+                    let unique: std::collections::HashSet<_> =
+                        self.chat.users.iter().map(|u| lower(&u.name)).collect();
+                    unique.len()
+                }),
             ),
         };
         let input_h = 64.0;
