@@ -4,6 +4,7 @@
 //! [`Hub`]-en. Den har rom, privatmeldinger, historikk, spill, et felles
 //! tegnebrett og (hvis den er slått på) en Claude-bot.
 
+pub mod accounts;
 pub mod bot;
 pub mod e2e;
 pub mod games;

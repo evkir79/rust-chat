@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::broadcast;
 
+use crate::accounts::{Accounts, StoredDm};
 use crate::bot::Bot;
 use crate::games;
 use crate::history::Store;
@@ -43,6 +44,8 @@ enum Target {
     Everyone,
     Room(String),
     User(u64),
+    /// Alle økter som er logget inn på kontoen (navn med små bokstaver).
+    Account(String),
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +60,8 @@ struct User {
     room: String,
     /// Offentlig nøkkel for ende-til-ende-kryptering, i base64.
     key: Option<String>,
+    /// Kontoen økten er logget inn på (navn med små bokstaver).
+    account: Option<String>,
 }
 
 struct Room {
@@ -81,6 +86,7 @@ struct State {
     rooms: BTreeMap<String, Room>,
     /// Er Claude-boten på? Da vises den i alle rom.
     bot: bool,
+    accounts: Accounts,
 }
 
 impl State {
@@ -175,6 +181,17 @@ impl Hub {
         }
         hub.store = Some(Arc::new(store));
         Ok(hub)
+    }
+
+    /// Lagrer kontoer og DM-er på disk (uten dette finnes de bare i minnet).
+    pub fn with_accounts(self, users: &Path, dms: &Path) -> anyhow::Result<Self> {
+        let accounts = Accounts::open(users, dms)?;
+        self.lock().accounts = accounts;
+        Ok(self)
+    }
+
+    pub fn account_count(&self) -> usize {
+        self.lock().accounts.len()
     }
 
     /// Slår på Claude-boten.
@@ -306,6 +323,7 @@ impl Hub {
                 profile: profile.clone(),
                 room: LOBBY.into(),
                 key: None,
+                account: None,
             },
         );
         self.to_room(id, LOBBY, system(format!("{} kom inn", profile.name)));
@@ -315,6 +333,9 @@ impl Hub {
             hub: self.clone(),
             rx,
             room: LOBBY.into(),
+            account: None,
+            token: None,
+            failed_logins: 0,
         }
     }
 }
@@ -339,7 +360,15 @@ pub struct Client {
     /// Kopi av rommet klienten er i. Bare klienten selv bytter rom, så den er
     /// alltid riktig, og [`Client::recv`] slipper å låse tilstanden for hver hendelse.
     room: String,
+    /// Kopi av kontoen økten er logget inn på (små bokstaver), som `room`.
+    account: Option<String>,
+    /// Innloggingsnøkkelen økten brukte, så `/loggut` kan slette den.
+    token: Option<String>,
+    failed_logins: u32,
 }
+
+/// Så mange feil passord tåles per tilkobling.
+const MAX_FAILED_LOGINS: u32 = 5;
 
 impl Client {
     pub fn profile(&self) -> Profile {
@@ -439,6 +468,12 @@ impl Client {
                 reply(format!("Her ({}): {}", names.len(), names.join(", ")))
             }
             "msg" | "pm" => self.private(arg),
+            "registrer" | "register" => self.register(arg),
+            "logginn" | "login" => self.login_password(arg),
+            "token" => self.login_token(arg),
+            "loggut" | "logout" => self.logout(),
+            "dm" if arg.is_empty() => self.conversations(),
+            "dm" => self.open_dm(arg),
             "me" if arg.is_empty() => reply("Skriv /me <handling>, f.eks. /me danser"),
             "me" => self.action(arg.chars().take(MAX_TEXT_LEN).collect()),
             "roll" | "terning" => match games::roll(if arg.is_empty() { "1d6" } else { arg }) {
@@ -482,6 +517,16 @@ impl Client {
         if let Err(e) = validate_name(new) {
             return reply(e);
         }
+        if let Some(acc) = &self.account {
+            return reply(format!(
+                "Du er logget inn som {acc}. Logg ut med /loggut for å bytte navn."
+            ));
+        }
+        if self.hub.lock().accounts.exists(new) {
+            return reply(format!(
+                "{new} er en registrert bruker. Er det deg? Logg inn med /logginn {new} <passord>"
+            ));
+        }
         let (old, room) = {
             let mut st = self.hub.lock();
             let lower = new.to_lowercase();
@@ -510,7 +555,11 @@ impl Client {
             let mut st = self.hub.lock();
             let me = st.users.get_mut(&self.id).expect("brukeren finnes");
             me.profile.color = color.to_string();
-            me.room.clone()
+            let room = me.room.clone();
+            if let Some(acc) = &self.account {
+                st.accounts.set_color(acc, color);
+            }
+            room
         };
         self.hub.announce_room(&room);
         vec![system(format!("Fargen din er nå {color}")), self.me_event()]
@@ -547,34 +596,322 @@ impl Client {
         let Some((to, text)) = arg.split_once(' ') else {
             return reply("Skriv /msg <navn> <melding>");
         };
-        let target = {
+        let text: String = text.trim().chars().take(MAX_TEXT_LEN).collect();
+        let me = self.profile();
+        // Mottakeren kan være pålogget, eller en konto som ikke er pålogget nå.
+        let (online, account) = {
             let st = self.hub.lock();
-            st.find_user(to)
-                .map(|id| (id, st.users[&id].profile.name.clone()))
+            let online = st.find_user(to).map(|id| {
+                let u = &st.users[&id];
+                (id, u.profile.name.clone(), u.account.clone())
+            });
+            let account = st.accounts.get(to).map(|a| a.name.clone());
+            (online, account)
         };
-        let Some((target_id, to_name)) = target else {
-            return reply(format!("Fant ingen som heter {to}."));
+        let to_name = match (&online, &account) {
+            (Some((_, name, _)), _) => name.clone(),
+            (None, Some(name)) => name.clone(),
+            (None, None) => return reply(format!("Fant ingen som heter {to}.")),
         };
-        if target_id == self.id {
+        if online.as_ref().is_some_and(|(id, ..)| *id == self.id)
+            || to_name.eq_ignore_ascii_case(&me.name)
+        {
             return reply("Du kan ikke sende privat melding til deg selv.");
         }
+        let ts = now();
         let event = Event::Private {
-            from: self.profile(),
-            to: to_name,
-            text: text.trim().chars().take(MAX_TEXT_LEN).collect(),
-            ts: now(),
+            from: me.clone(),
+            to: to_name.clone(),
+            text: text.clone(),
+            ts,
         };
-        self.hub
-            .send(self.id, Target::User(target_id), event.clone());
-        vec![event]
+        let mut out = vec![event.clone()];
+
+        // DM-er lagres når både avsender og mottaker har konto.
+        let stored = self.account.is_some() && account.is_some();
+        if stored {
+            let mut st = self.hub.lock();
+            st.accounts.add_dm(StoredDm {
+                from: me.name.clone(),
+                from_color: me.color.clone(),
+                to: to_name.clone(),
+                text,
+                ts,
+            });
+            // Du har lest din egen samtale.
+            st.accounts.mark_read(&me.name, &to_name, ts);
+        }
+
+        match (online, stored) {
+            (Some((_, _, Some(acc))), _) => {
+                self.hub.send(self.id, Target::Account(acc.clone()), event);
+            }
+            (Some((id, _, None)), _) => self.hub.send(self.id, Target::User(id), event),
+            (None, true) => out.push(system(format!(
+                "{to_name} er ikke pålogget, men får meldingen ved neste innlogging."
+            ))),
+            (None, false) => {
+                return reply(format!(
+                    "{to_name} er ikke pålogget. Logg inn (/registrer eller /logginn) for å sende meldinger som lagres."
+                ));
+            }
+        }
+        if stored {
+            let lower = to_name.to_lowercase();
+            let list = self.hub.lock().accounts.conversations(&to_name);
+            self.hub.send(
+                SERVER_ID,
+                Target::Account(lower),
+                Event::Conversations { list },
+            );
+            out.extend(self.conversations());
+        }
+        out
+    }
+
+    // ── Kontoer ────────────────────────────────────────────────────
+
+    fn register(&mut self, arg: &str) -> Vec<Event> {
+        let Some((name, password)) = arg.split_once(' ') else {
+            return reply("Skriv /registrer <navn> <passord>");
+        };
+        let password = password.trim();
+        if self.account.is_some() {
+            return reply("Du er allerede logget inn. Logg ut først med /loggut.");
+        }
+        if let Err(e) = validate_name(name) {
+            return reply(e);
+        }
+        let lower = name.to_lowercase();
+        if lower.starts_with("gjest-") || lower == crate::bot::BOT_NAME {
+            return reply(format!("{name} kan ikke brukes som brukernavn."));
+        }
+        if !(crate::accounts::MIN_PASSWORD..=crate::accounts::MAX_PASSWORD)
+            .contains(&password.chars().count())
+        {
+            return reply(format!(
+                "Passordet må ha minst {} tegn.",
+                crate::accounts::MIN_PASSWORD
+            ));
+        }
+        {
+            let st = self.hub.lock();
+            if st.accounts.exists(name) {
+                return reply(format!(
+                    "{name} er allerede registrert. Logg inn med /logginn."
+                ));
+            }
+            if st
+                .find_user(name)
+                .is_some_and(|id| id != self.id && st.users[&id].account.is_none())
+            {
+                return reply(format!("Noen bruker navnet {name} akkurat nå."));
+            }
+        }
+        // Hashingen tar litt tid, så den gjøres uten lås.
+        let hash = match crate::accounts::hash_password(password) {
+            Ok(h) => h,
+            Err(e) => return reply(e.to_string()),
+        };
+        let color = self.profile().color;
+        let token = {
+            let mut st = self.hub.lock();
+            if st.accounts.exists(name) {
+                return reply(format!("{name} ble nettopp registrert av noen andre."));
+            }
+            st.accounts.register(name, hash, &color)
+        };
+        let mut out = vec![system(format!(
+            "Velkommen, {name}! Kontoen er laget, og du blir logget inn automatisk neste gang."
+        ))];
+        out.extend(self.become_account(name, Some(token)));
+        out
+    }
+
+    fn login_password(&mut self, arg: &str) -> Vec<Event> {
+        let Some((name, password)) = arg.split_once(' ') else {
+            return reply("Skriv /logginn <navn> <passord>");
+        };
+        if self.failed_logins >= MAX_FAILED_LOGINS {
+            return reply("For mange feil passord. Koble til på nytt for å prøve igjen.");
+        }
+        let hash = self.hub.lock().accounts.get(name).map(|a| a.hash.clone());
+        // Sjekk passordet selv om kontoen ikke finnes, så svartiden ikke avslører det.
+        let dummy = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
+        let ok =
+            crate::accounts::verify_password(password.trim(), hash.as_deref().unwrap_or(dummy))
+                && hash.is_some();
+        if !ok {
+            self.failed_logins += 1;
+            return reply("Feil brukernavn eller passord.");
+        }
+        let token = self.hub.lock().accounts.new_token(name);
+        self.become_account(name, Some(token))
+    }
+
+    fn login_token(&mut self, token: &str) -> Vec<Event> {
+        let name = self
+            .hub
+            .lock()
+            .accounts
+            .by_token(token)
+            .map(|a| a.name.clone());
+        match name {
+            Some(name) => {
+                let mut out = self.become_account(&name, None);
+                self.token = Some(token.to_string());
+                out.insert(0, system(format!("Logget inn som {name}.")));
+                out
+            }
+            None => vec![
+                system("Innloggingen er utløpt. Logg inn på nytt med /logginn."),
+                Event::LoggedOut,
+            ],
+        }
+    }
+
+    /// Gjør økten om til kontoen `name`: navn, farge og krypteringsnøkkel.
+    fn become_account(&mut self, name: &str, token: Option<String>) -> Vec<Event> {
+        let (old, new, room, unread) = {
+            let mut st = self.hub.lock();
+            let Some(acc) = st.accounts.get(name).cloned() else {
+                return reply("Fant ikke kontoen.");
+            };
+            let lower = acc.name.to_lowercase();
+            // En gjest som bruker navnet, får et gjestenavn.
+            let squatter = st.users.iter().find_map(|(id, u)| {
+                (*id != self.id && u.account.is_none() && u.profile.name.to_lowercase() == lower)
+                    .then_some(*id)
+            });
+            if let Some(id) = squatter
+                && let Some(u) = st.users.get_mut(&id)
+            {
+                u.profile.name = format!("gjest-{id}");
+            }
+            let me = st.users.get_mut(&self.id).expect("brukeren finnes");
+            let old = std::mem::replace(&mut me.profile.name, acc.name.clone());
+            me.profile.color = acc.color.clone();
+            me.account = Some(lower.clone());
+            let my_key = me.key.clone();
+            let room = me.room.clone();
+            if let Some(k) = my_key {
+                st.accounts.set_key(&lower, &k);
+            }
+            let unread: usize = st
+                .accounts
+                .conversations(&lower)
+                .iter()
+                .map(|c| c.unread)
+                .sum();
+            (old, acc.name, room, unread)
+        };
+        self.account = Some(new.to_lowercase());
+        if let Some(t) = &token {
+            self.token = Some(t.clone());
+        }
+        if !old.eq_ignore_ascii_case(&new) {
+            self.hub.to_room(
+                self.id,
+                &room,
+                system(format!("{old} logget inn som {new}")),
+            );
+        }
+        self.hub.announce_room(&room);
+        let mut out = vec![
+            Event::LoggedIn {
+                name: new.clone(),
+                token,
+            },
+            self.me_event(),
+        ];
+        out.extend(self.conversations());
+        if unread > 0 {
+            out.push(system(format!(
+                "Du har {unread} uleste {}. Åpne med /dm <navn>.",
+                if unread == 1 { "melding" } else { "meldinger" }
+            )));
+        }
+        out
+    }
+
+    fn logout(&mut self) -> Vec<Event> {
+        let Some(acc) = self.account.take() else {
+            return reply("Du er ikke logget inn.");
+        };
+        let guest = format!("gjest-{}", self.id);
+        let room = {
+            let mut st = self.hub.lock();
+            if let Some(t) = self.token.take() {
+                st.accounts.remove_token(&acc, &t);
+            }
+            let me = st.users.get_mut(&self.id).expect("brukeren finnes");
+            me.account = None;
+            me.profile.name = guest.clone();
+            me.room.clone()
+        };
+        self.hub.announce_room(&room);
+        vec![
+            Event::LoggedOut,
+            system(format!("Logget ut. Du er nå {guest}.")),
+            self.me_event(),
+            Event::Conversations { list: Vec::new() },
+        ]
+    }
+
+    fn conversations(&mut self) -> Vec<Event> {
+        let Some(acc) = &self.account else {
+            return reply("Logg inn for å ha lagrede samtaler: /registrer <navn> <passord>");
+        };
+        let list = self.hub.lock().accounts.conversations(acc);
+        vec![Event::Conversations { list }]
+    }
+
+    fn open_dm(&mut self, name: &str) -> Vec<Event> {
+        let Some(acc) = self.account.clone() else {
+            return reply("Logg inn for å ha lagrede samtaler: /registrer <navn> <passord>");
+        };
+        let name = name.trim().trim_start_matches('@');
+        let (with, events) = {
+            let mut st = self.hub.lock();
+            let Some(peer) = st.accounts.get(name).map(|a| a.name.clone()) else {
+                drop(st);
+                return reply(format!(
+                    "{name} har ingen konto. Bruk /msg {name} <tekst> for vanlige private meldinger."
+                ));
+            };
+            let dms = st.accounts.conversation(&acc, &peer);
+            if let Some(last) = dms.last() {
+                st.accounts.mark_read(&acc, &peer, last.ts);
+            }
+            let events = dms
+                .into_iter()
+                .map(|d| Event::Private {
+                    from: Profile {
+                        name: d.from,
+                        color: d.from_color,
+                    },
+                    to: d.to,
+                    text: d.text,
+                    ts: d.ts,
+                })
+                .collect();
+            (peer, events)
+        };
+        let mut out = vec![Event::Dms { with, events }];
+        out.extend(self.conversations());
+        out
     }
 
     fn set_key(&mut self, key: &str) -> Vec<Event> {
         if crate::e2e::parse_key(key).is_none() {
             return reply("Ugyldig nøkkel.");
         }
-        if let Some(me) = self.hub.lock().users.get_mut(&self.id) {
+        let mut st = self.hub.lock();
+        if let Some(me) = st.users.get_mut(&self.id) {
             me.key = Some(key.to_string());
+        }
+        if let Some(acc) = &self.account {
+            st.accounts.set_key(acc, key);
         }
         Vec::new()
     }
@@ -594,7 +931,14 @@ impl Client {
                 "{} har ikke kryptering (gammel klient eller nc).",
                 u.profile.name
             )),
-            None => reply(format!("Fant ingen som heter {name}.")),
+            None => match st.accounts.get(name) {
+                Some(a) if a.key.is_some() => vec![Event::Key {
+                    name: a.name.clone(),
+                    key: a.key.clone().unwrap_or_default(),
+                }],
+                Some(a) => reply(format!("{} har ikke kryptering ennå.", a.name)),
+                None => reply(format!("Fant ingen som heter {name}.")),
+            },
         }
     }
 
@@ -800,6 +1144,7 @@ impl Client {
             Target::Everyone => true,
             Target::User(id) => *id == self.id,
             Target::Room(room) => *room == self.room,
+            Target::Account(name) => self.account.as_deref() == Some(name.as_str()),
         }
     }
 }
@@ -907,5 +1252,75 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn accounts_and_stored_dms() {
+        let dir = std::env::temp_dir().join(format!("rust-chat-test-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (users, dms) = (dir.join("brukere.json"), dir.join("dm.jsonl"));
+        let hub = Hub::new().with_accounts(&users, &dms).unwrap();
+
+        // Even registrerer seg og logger ut; Kari registrerer seg.
+        let mut even = hub.join();
+        let out = even.input("/registrer Even hemmelig1");
+        let Some(Event::LoggedIn {
+            token: Some(token), ..
+        }) = out.get(1)
+        else {
+            panic!("ingen innlogging: {out:?}");
+        };
+        let token = token.clone();
+        assert_eq!(even.profile().name, "Even");
+        drop(even);
+        let mut kari = hub.join();
+        assert!(
+            texts(&kari.input("/registrer kari kort"))
+                .iter()
+                .any(|t| t.contains("minst"))
+        );
+        kari.input("/registrer kari hemmelig2");
+
+        // Navnet er reservert for gjester.
+        let mut gjest = hub.join();
+        assert!(texts(&gjest.input("/nick even"))[0].contains("registrert bruker"));
+
+        // Kari sender DM til Even som ikke er pålogget.
+        let out = kari.input("/msg even hei, er du der?");
+        assert!(texts(&out).iter().any(|t| t.contains("neste innlogging")));
+
+        // Even logger inn med nøkkelen og ser en ulest melding.
+        let mut even = hub.join();
+        let out = even.input(&format!("/token {token}"));
+        assert!(texts(&out).iter().any(|t| t.contains("1 uleste melding")));
+        let out = even.input("/dm kari");
+        let Some(Event::Dms { with, events }) = out.first() else {
+            panic!("ingen samtale: {out:?}");
+        };
+        assert_eq!((with.as_str(), events.len()), ("kari", 1));
+        let Some(Event::Conversations { list }) = out.get(1) else {
+            panic!()
+        };
+        assert_eq!(list[0].unread, 0);
+
+        // Feil passord og utlogging.
+        assert_eq!(
+            texts(&gjest.input("/logginn even feil")),
+            ["Feil brukernavn eller passord."]
+        );
+        even.input("/loggut");
+        assert!(matches!(
+            even.input(&format!("/token {token}"))[1],
+            Event::LoggedOut
+        ));
+        drop((even, kari, gjest));
+
+        // Alt overlever en omstart.
+        let hub = Hub::new().with_accounts(&users, &dms).unwrap();
+        let mut even = hub.join();
+        let out = even.input("/logginn EVEN hemmelig1");
+        assert!(matches!(out[0], Event::LoggedIn { .. }));
+        assert_eq!(hub.lock().accounts.conversation("even", "kari").len(), 1);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

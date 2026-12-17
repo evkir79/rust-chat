@@ -16,6 +16,7 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient.
 - `src/hub.rs`: `Hub` (én `Mutex<State>` med brukere/rom/historikk/spill/tegnebrett; én broadcast av `Envelope{from_id, target: Everyone|Room|User, event}`), `Client` (`input` → kommandoer, returnerer svar kun til avsender; `room` caches i `Client` så `recv`/`try_recv` ikke låser; `Drop` melder avgang). `enable_bot`/`ask_bot`
 - `src/protocol.rs`: `Event` (serde, `#[serde(tag = "t")]`), `Profile`, `RoomInfo`, `Ttt`, `CANVAS_W/H`, `encode_image`/`decode_image`
 - `src/session.rs`: `serve` generisk over `AsyncRead`/`AsyncWrite`; moduser `Plain` (nc), `Json` (`/json`, ny klient), `Legacy` (`/tui`, klienter v0.1–v0.2). Spamgrense 15 linjer/5 s (ikke `/pixel`, `/typing`, `/key`), maks linje 32 kB, samler ventende hendelser i én skriving
+- `src/accounts.rs`: `Accounts` (kontoer i `brukere.json` (`CHAT_USERS`), argon2id-hash, innloggingsnøkler lagret som SHA-256, DM-er som JSON-linjer i `dm.jsonl` (`CHAT_DMS`), uleste via `last_read`). Hub: `Target::Account`, kommandoer `/registrer /logginn /token /loggut /dm`; hendelser `LoggedIn LoggedOut Conversations Dms`. Klienten lagrer token + e2e-nøkkel i `~/.config/rust-chat/` (`src/bin/client/config.rs`)
 - `src/history.rs` (JSON-linjer på disk, `CHAT_HISTORY`, standard `chat-historikk.jsonl`), `src/games.rs` (terning, mynt, 8ball, `Ttt`), `src/e2e.rs` (X25519 + ChaCha20-Poly1305, `e2e:`-prefiks), `src/bot.rs` (Claude via reqwest, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, standard `claude-opus-5-5`, effort low, `fallbacks: "default"`)
 - `src/lib.rs`: `COLORS`, `LOGO`, `validate_name`, `validate_room`, `color_index`, `set_quiet`/`log`
 - `src/tcp.rs`, `src/quic.rs`: transporter. rustls med `ring` (ikke aws-lc-rs: krever CMake/NASM på Windows); reqwest bygges med `rustls-no-provider` og bruker samme ring-leverandør
@@ -31,7 +32,7 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient.
 - Gammel modus: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
 
 ## Status
-v0.3.1 (2026-12-17, med kommandomeny): alt fra «100× kulere»-lista er bygget: rom, historikk, /msg, /emsg, /me, skriver-indikator, nevninger med pip, temaer, animert intro, markdown, emoji, rulling, Tab, terninger, tre på rad, bilder, tegnebrett, Claude-bot, spamgrense, lasttest (1000 klienter, 638k leveringer/s). Neste: SSH-tilgang (vennen på Windows slipper da nedlasting; Smart App Control blokkerer usignerte exe-filer), passord, graceful shutdown.
+v0.3.1 (2026-12-17, med kommandomeny): alt fra «100× kulere»-lista er bygget: rom, historikk, /msg, /emsg, /me, skriver-indikator, nevninger med pip, temaer, animert intro, markdown, emoji, rulling, Tab, terninger, tre på rad, bilder, tegnebrett, Claude-bot, spamgrense, lasttest (1000 klienter, 638k leveringer/s). Neste: SSH-tilgang (vennen på Windows slipper da nedlasting; Smart App Control blokkerer usignerte exe-filer), passord, graceful shutdown. Uutgitt: faste brukere + lagrede DM-er.
 
 ## Tokensparing
 - Ikke les `target/` eller `Cargo.lock`.

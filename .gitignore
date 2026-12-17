@@ -1,3 +1,6 @@
 /target
 .DS_Store
 /chat-historikk.jsonl
+/brukere.json
+/brukere.tmp
+/dm.jsonl

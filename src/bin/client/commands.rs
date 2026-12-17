@@ -37,9 +37,27 @@ const fn cmd(
     }
 }
 
-pub const GROUPS: [&str; 5] = ["Chat", "Rom", "Profil", "Moro", "Annet"];
+pub const GROUPS: [&str; 6] = ["Chat", "Konto", "Rom", "Profil", "Moro", "Annet"];
 
-pub const ALL: [Cmd; 21] = [
+pub const ALL: [Cmd; 26] = [
+    cmd(
+        "/dm",
+        "<navn>",
+        "åpne en lagret samtale (Esc lukker)",
+        "Chat",
+    ),
+    cmd(
+        "/registrer",
+        "<navn> <passord>",
+        "lag en fast bruker",
+        "Konto",
+    ),
+    cmd(
+        "/logginn",
+        "<navn> <passord>",
+        "logg inn på brukeren din",
+        "Konto",
+    ),
     cmd("/msg", "<navn> <tekst>", "privat melding", "Chat"),
     cmd(
         "/emsg",
@@ -60,6 +78,7 @@ pub const ALL: [Cmd; 21] = [
         "gå til et rom (lages hvis det ikke finnes)",
         "Rom",
     ),
+    cmd("/loggut", "", "logg ut (og glem innloggingen her)", "Konto"),
     cmd("/rom", "", "vis alle rom", "Rom"),
     cmd("/liste", "", "vis hvem som er her", "Rom"),
     cmd("/nick", "<navn>", "bytt navn", "Profil"),
@@ -76,6 +95,7 @@ pub const ALL: [Cmd; 21] = [
     cmd("/avslutt", "", "lukk chatten", "Annet"),
     cmd("/ttt", "slutt", "avslutt tre på rad", "Moro"),
     cmd("/ttt", "<1-9>", "sett merke i en rute", "Moro"),
+    cmd("/dm", "", "vis samtalene dine", "Chat"),
 ];
 
 /// Kommandoene som passer til det som er skrevet, f.eks. `/n` → `/nick`, `/nøkkel`.
@@ -124,7 +144,9 @@ mod tests {
     fn menu_filters() {
         let names: Vec<_> = matching("/n").iter().map(|c| c.name).collect();
         assert_eq!(names, ["/nick", "/nøkkel"]);
-        assert_eq!(matching("/").len(), 19);
+        let names: Vec<_> = matching("/l").iter().map(|c| c.name).collect();
+        assert_eq!(names, ["/logginn", "/loggut", "/liste"]);
+        assert_eq!(matching("/").len(), 23);
         assert!(matching("/nick even").is_empty());
         assert!(matching("hei").is_empty());
     }

@@ -8,6 +8,7 @@
 
 mod app;
 mod commands;
+mod config;
 mod markup;
 mod theme;
 mod ui;
@@ -306,6 +307,24 @@ async fn run_command(app: &mut App, writer: &mut Writer, text: &str) -> anyhow::
                 }
             }
         }
+        "/dm" if arg.is_empty() => {
+            if app.conversations.is_empty() {
+                app.system("Ingen samtaler ennå. Start en med /dm <navn>.");
+            }
+            for c in app.conversations.clone() {
+                let unread = if c.unread > 0 {
+                    format!(" ({} uleste)", c.unread)
+                } else {
+                    String::new()
+                };
+                app.system(format!("✉ {}{unread}: /dm {}", c.name, c.name));
+            }
+        }
+        "/dm" => {
+            // Hent nøkkelen først, så krypterte meldinger i samtalen kan leses.
+            send(writer, &format!("/pubkey {arg}")).await?;
+            send(writer, &format!("/dm {arg}")).await?;
+        }
         "/hjelp" | "/help" => {
             for line in commands::help_lines() {
                 app.system(line);
@@ -383,9 +402,15 @@ async fn run(
         }
     });
 
+    // Innloggingen huskes per serveradresse (uten «(UDP)»).
+    let server_key = server.trim_end_matches(" (UDP)").to_string();
     let mut app = App::new(server);
+    app.identity = config::identity();
     // Gi serveren vår offentlige nøkkel, så andre kan sende oss krypterte meldinger.
     send(&mut writer, &format!("/key {}", app.identity.public_b64())).await?;
+    if let Some(token) = config::token(&server_key) {
+        send(&mut writer, &format!("/token {token}")).await?;
+    }
 
     let mut frames = tokio::time::interval(FRAME);
     let mut area = ratatui::layout::Rect::default();
@@ -409,6 +434,9 @@ async fn run(
                 if effect.notify {
                     bell();
                     set_title(app.unseen);
+                }
+                if let Some(login) = effect.login {
+                    config::set_token(&server_key, login.as_deref());
                 }
                 if let Some(name) = effect.key_for {
                     flush_pending(&mut app, &mut writer, &name).await?;
@@ -438,6 +466,13 @@ async fn run(
                                 send(&mut writer, &format!("/pixel {} {}{c}", cell.0, cell.1))
                                     .await?;
                             }
+                        } else if matches!(m.kind, M::Down(MouseButton::Left))
+                            && let Some(peer) = layout
+                                .conversations
+                                .and_then(|r| ui::conversation_at(r, &app, m.row))
+                        {
+                            send(&mut writer, &format!("/pubkey {peer}")).await?;
+                            send(&mut writer, &format!("/dm {peer}")).await?;
                         } else if matches!(m.kind, M::Down(MouseButton::Left))
                             && let Some(room) =
                                 layout.rooms.and_then(|r| ui::room_at(r, &app, m.row))
@@ -494,6 +529,10 @@ async fn run(
                 let half_page = (area.height / 3).max(3) as usize;
                 match key.code {
                     KeyCode::Esc if app.canvas_open => app.canvas_open = false,
+                    KeyCode::Esc if app.view.is_some() => {
+                        app.view = None;
+                        app.scroll = 0;
+                    }
                     KeyCode::Esc => break,
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Enter if board => {
@@ -510,6 +549,13 @@ async fn run(
                             if let Flow::Quit = run_command(&mut app, &mut writer, &text).await? {
                                 break;
                             }
+                        } else if let Some(peer) = app.view.clone() {
+                            // I en åpen samtale går meldingen bare til den andre.
+                            send(
+                                &mut writer,
+                                &format!("/msg {peer} {}", markup::emojify(&text)),
+                            )
+                            .await?;
                         } else {
                             send(&mut writer, &markup::emojify(&text)).await?;
                             app.last_typing_sent = None;
@@ -672,7 +718,8 @@ mod tests {
         let screen = render(&app, 100, 30);
         println!("{screen}");
         assert!(screen.contains("kommandoer"));
-        assert!(screen.contains("/msg <navn> <tekst>   privat melding"));
+        assert!(screen.contains("/msg <navn> <tekst>"));
+        assert!(screen.contains("privat melding"));
         // Filtrering: /fa gir bare /farge.
         app.input = "/fa".into();
         assert_eq!(app.menu().len(), 1);

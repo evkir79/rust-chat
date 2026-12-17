@@ -22,6 +22,7 @@ pub struct Areas {
     pub log: Rect,
     pub canvas: Option<Rect>,
     pub rooms: Option<Rect>,
+    pub conversations: Option<Rect>,
     pub game: Option<Rect>,
     pub users: Option<Rect>,
     pub input: Rect,
@@ -58,17 +59,24 @@ pub fn layout(area: Rect, app: &App) -> Areas {
         (None, main)
     };
 
-    let (mut rooms, mut game, mut users) = (None, None, None);
+    let (mut rooms, mut conversations, mut game, mut users) = (None, None, None, None);
     if let Some(side) = side {
         let room_h = (app.rooms.len() as u16 + 2).clamp(3, 8);
+        let conv_h = if app.logged_in.is_some() {
+            (app.conversations.len().max(1) as u16 + 2).min(8)
+        } else {
+            0
+        };
         let game_h = if app.game.is_some() { 9 } else { 0 };
-        let [r, g, u] = Layout::vertical([
+        let [r, c, g, u] = Layout::vertical([
             Constraint::Length(room_h),
+            Constraint::Length(conv_h),
             Constraint::Length(game_h),
             Constraint::Min(3),
         ])
         .areas(side);
         rooms = Some(r);
+        conversations = (conv_h > 0).then_some(c);
         game = (game_h > 0).then_some(g);
         users = Some(u);
     }
@@ -79,6 +87,7 @@ pub fn layout(area: Rect, app: &App) -> Areas {
         log,
         canvas,
         rooms,
+        conversations,
         game,
         users,
         input,
@@ -96,6 +105,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_log(frame, a.log, app);
     if let Some(r) = a.canvas {
         draw_canvas(frame, r, app);
+    }
+    if let Some(r) = a.conversations {
+        draw_conversations(frame, r, app);
     }
     if let Some(r) = a.rooms {
         draw_rooms(frame, r, app);
@@ -293,15 +305,30 @@ fn typing_line(app: &App) -> Option<Line<'static>> {
 
 fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
     let t = &app.theme;
-    let title = Line::from(format!(" #{} ", app.room).fg(t.accent).bold());
-    let mut block = rounded(title, t.dim);
-    if let Some(typing) = typing_line(app) {
+    let (title, border, entries) = match &app.view {
+        Some(peer) => (
+            Line::from(vec![
+                format!(" ✉ {peer} ").fg(PRIVATE).bold(),
+                format!("· Esc tilbake til #{} ", app.room).fg(t.dim),
+            ]),
+            PRIVATE,
+            &app.dm_entries,
+        ),
+        None => (
+            Line::from(format!(" #{} ", app.room).fg(t.accent).bold()),
+            t.dim,
+            &app.entries,
+        ),
+    };
+    let mut block = rounded(title, border);
+    if app.view.is_none()
+        && let Some(typing) = typing_line(app)
+    {
         block = block.title_bottom(typing);
     }
     let inner = block.inner(area);
     let width = inner.width as usize;
-    let lines: Vec<Line> = app
-        .entries
+    let lines: Vec<Line> = entries
         .iter()
         .flat_map(|e| entry_lines(e, width, app))
         .collect();
@@ -578,15 +605,83 @@ fn draw_users(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).block(rounded(title, t.dim)), area);
 }
 
+/// `/logginn even hemmelig` vises som `/logginn even ••••••••`.
+pub fn mask_password(input: &str) -> String {
+    for cmd in ["/logginn ", "/registrer "] {
+        if let Some(rest) = input.strip_prefix(cmd)
+            && let Some((name, password)) = rest.split_once(' ')
+        {
+            return format!("{cmd}{name} {}", "•".repeat(password.chars().count()));
+        }
+    }
+    input.to_string()
+}
+
+fn draw_conversations(frame: &mut Frame, area: Rect, app: &App) {
+    let t = &app.theme;
+    let unread: usize = app.conversations.iter().map(|c| c.unread).sum();
+    let title = if unread > 0 {
+        Line::from(vec![
+            " samtaler ".fg(t.dim),
+            format!("{unread} nye ").fg(PRIVATE).bold(),
+        ])
+    } else {
+        Line::from(" samtaler · /dm ".fg(t.dim))
+    };
+    let lines: Vec<Line> = if app.conversations.is_empty() {
+        vec![Line::from(" /dm <navn> starter en".fg(t.dim).italic())]
+    } else {
+        app.conversations
+            .iter()
+            .map(|c| {
+                let open = app
+                    .view
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&c.name));
+                let style = if open || c.unread > 0 {
+                    Style::new().fg(PRIVATE).bold()
+                } else {
+                    Style::new()
+                };
+                let mut spans = vec![
+                    Span::styled(if open { " ▸ ✉ " } else { "   ✉ " }, style),
+                    Span::styled(c.name.clone(), style),
+                ];
+                if c.unread > 0 {
+                    spans.push(Span::styled(
+                        format!("  {}", c.unread),
+                        Style::new().fg(Color::Black).bg(PRIVATE).bold(),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).block(rounded(title, t.dim)), area);
+}
+
+/// Hvilken samtale i sidepanelet et klikk på linje `y` traff.
+pub fn conversation_at(area: Rect, app: &App, y: u16) -> Option<String> {
+    let i = y.checked_sub(area.y + 1)? as usize;
+    app.conversations.get(i).map(|c| c.name.clone())
+}
+
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     let c = app.my_color();
     let who = app.me.as_ref().map_or("melding".into(), |p| p.name.clone());
-    let title = Line::from(format!(" ✎ {who} ").fg(c).bold());
+    let mut title = vec![format!(" ✎ {who} ").fg(c).bold()];
+    if app.logged_in.is_some() {
+        title.push("✓ ".fg(app.theme.dim));
+    }
+    if let Some(peer) = &app.view {
+        title.push(format!("→ {peer} ").fg(PRIVATE));
+    }
+    let title = Line::from(title);
     let block = rounded(title, c).padding(Padding::horizontal(1));
     let inner_w = area.width.saturating_sub(4) as usize;
 
-    // Vis slutten av teksten hvis den er lengre enn feltet.
-    let chars: Vec<char> = app.input.chars().collect();
+    // Vis slutten av teksten hvis den er lengre enn feltet. Passord vises som prikker.
+    let chars: Vec<char> = mask_password(&app.input).chars().collect();
     let skip = chars.len().saturating_sub(inner_w.saturating_sub(1));
     let shown: String = chars[skip..].iter().collect();
     let text = if app.input.is_empty() {

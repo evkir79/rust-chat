@@ -232,6 +232,22 @@ fn plain(event: &Event) -> Vec<String> {
             out
         }
         Event::Game { game: Some(game) } => board(game),
+        Event::LoggedIn { name, .. } => vec![format!("{DIM}* Du er logget inn som {name}.{RESET}")],
+        Event::Conversations { list } => list
+            .iter()
+            .filter(|c| c.unread > 0)
+            .map(|c| {
+                format!(
+                    "\x1b[35m✉ {} uleste fra {}{RESET} (/dm {})",
+                    c.unread, c.name, c.name
+                )
+            })
+            .collect(),
+        Event::Dms { with, events } => {
+            let mut out = vec![format!("{DIM}── samtale med {with} ──{RESET}")];
+            out.extend(events.iter().flat_map(plain));
+            out
+        }
         Event::Image {
             from, w, h, data, ..
         } => {
@@ -264,6 +280,10 @@ fn legacy(event: &Event) -> Vec<String> {
             vec![format!("USERS\t{}", list.join("\t"))]
         }
         Event::History { events } => events.iter().flat_map(legacy).collect(),
+        Event::LoggedIn { name, .. } => vec![format!("SYS\tDu er logget inn som {name}.")],
+        Event::Dms { with, events } => std::iter::once(format!("SYS\t── samtale med {with} ──"))
+            .chain(events.iter().flat_map(legacy))
+            .collect(),
         Event::Game { game: Some(game) } => board(game)
             .iter()
             .map(|l| format!("SYS\t{}", strip_ansi(l)))

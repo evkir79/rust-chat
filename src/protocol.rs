@@ -39,6 +39,15 @@ pub struct Ttt {
     pub over: bool,
 }
 
+/// En DM-samtale i sidepanelet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub name: String,
+    pub unread: usize,
+    /// Tidspunkt for siste melding.
+    pub last: i64,
+}
+
 /// Alt som kan skje i chatten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -103,6 +112,22 @@ pub enum Event {
         x: u16,
         y: u16,
         c: u8,
+    },
+    /// Du er logget inn. `token` er en ny innloggingsnøkkel klienten kan huske.
+    LoggedIn {
+        name: String,
+        token: Option<String>,
+    },
+    /// Du er logget ut (eller innloggingsnøkkelen var ugyldig): glem nøkkelen.
+    LoggedOut,
+    /// Dine DM-samtaler, nyeste først.
+    Conversations {
+        list: Vec<Conversation>,
+    },
+    /// En hel DM-samtale (som `Private`-hendelser), svar på `/dm navn`.
+    Dms {
+        with: String,
+        events: Vec<Event>,
     },
     /// Svar på `/pubkey`: en brukers offentlige nøkkel for ende-til-ende-kryptering.
     Key {

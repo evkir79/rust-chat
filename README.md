@@ -33,6 +33,8 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
 - **@nevninger**: linjen lyser opp, terminalen piper og vinduets tittel viser antall uleste
 - **«skriver …»** med animerte prikker, `/me`, markdown (`**fet**`, `*kursiv*`, `` `kode` ``, lenker) og emoji-snarveier (`:fire:` → 🔥, `:rust:` → 🦀)
 - **Private meldinger** med `/msg`, og **ende-til-ende-krypterte** med `/emsg` (X25519 + ChaCha20-Poly1305: serveren ser bare chiffertekst)
+- **Faste brukere** med `/registrer` og `/logginn`: passord lagres som argon2id-hash, og klienten logger inn automatisk neste gang
+- **Lagrede DM-er**: samtaler mellom brukere overlever omstart, meldinger til noen som er logget av leveres ved innlogging, og uleste vises i sidepanelet (`/dm <navn>`)
 - **Spill**: tre på rad med piltastene (`/ttt kari`), terninger (`/roll 2d6`), myntkast og den magiske kula
 - **Felles tegnebrett** (`/tegn`): tegn med musa sammen med alle i rommet
 - **Bilder** (`/bilde katt.png`): blir fargede halvblokker i terminalen, også for `nc`-brukere
@@ -92,7 +94,11 @@ git tag v0.2.0 && git push origin v0.2.0
 | `/farge <farge>` | Bytter profilfarge: rød, oransje, gul, grønn, cyan, blå, lilla, rosa |
 | `/join <rom>`, `/rom` | Bytter rom, viser romlista |
 | `/liste` | Viser hvem som er i rommet |
-| `/msg <navn> <tekst>` | Privat melding |
+| `/msg <navn> <tekst>` | Privat melding (lagres hvis dere begge har bruker) |
+| `/registrer <navn> <passord>` | Lag en fast bruker |
+| `/logginn <navn> <passord>` | Logg inn (klienten husker det) |
+| `/loggut` | Logg ut og glem innloggingen |
+| `/dm [navn]` | Vis samtalene dine, eller åpne én (Esc lukker) |
 | `/emsg <navn> <tekst>` | Ende-til-ende-kryptert privat melding (terminalklienten) |
 | `/nøkkel` | Viser fingeravtrykk av krypteringsnøklene, så dere kan sjekke dem |
 | `/me <handling>` | `✦ even danser` |

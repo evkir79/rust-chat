@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 use ratatui::style::Color;
 use rust_chat::e2e::{self, Identity};
-use rust_chat::protocol::{CANVAS_H, CANVAS_W, Event, RoomInfo, Ttt, decode_image};
+use rust_chat::protocol::{CANVAS_H, CANVAS_W, Conversation, Event, RoomInfo, Ttt, decode_image};
 use rust_chat::{Profile, color_rgb};
 
 use crate::markup;
@@ -57,6 +57,14 @@ pub enum Entry {
 /// All tilstand klienten tegner fra.
 pub struct App {
     pub server: String,
+    /// Kontoen du er logget inn på.
+    pub logged_in: Option<String>,
+    /// DM-samtalene dine, nyeste først.
+    pub conversations: Vec<Conversation>,
+    /// `Some(navn)` når en DM-samtale er åpen i stedet for rommet.
+    pub view: Option<String>,
+    /// Meldingene i den åpne DM-samtalen.
+    pub dm_entries: Vec<Entry>,
     pub me: Option<Profile>,
     pub room: String,
     pub connected: bool,
@@ -135,6 +143,8 @@ pub struct Effect {
     pub notify: bool,
     /// Vi fikk nøkkelen til denne brukeren, så ventende `/emsg` kan sendes.
     pub key_for: Option<String>,
+    /// `Some(Some(nøkkel))`: husk innloggingen. `Some(None)`: glem den.
+    pub login: Option<Option<String>>,
 }
 
 impl App {
@@ -165,6 +175,10 @@ impl App {
             menu_index: 0,
             menu_closed: false,
             last_typing_sent: None,
+            logged_in: None,
+            conversations: Vec::new(),
+            view: None,
+            dm_entries: Vec::new(),
             identity: Identity::new(),
             keys: HashMap::new(),
             pending: Vec::new(),
@@ -289,14 +303,26 @@ impl App {
                 } else {
                     text
                 };
-                self.push(Entry::Private {
+                let peer = if mine { to.clone() } else { from.name.clone() };
+                let entry = Entry::Private {
                     time: clock(ts),
                     from,
                     to,
                     text,
                     mine,
                     encrypted,
-                });
+                };
+                // I en åpen samtale havner meldingen der; ellers i rommet som et varsel.
+                if self
+                    .view
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&peer))
+                {
+                    self.dm_entries.push(entry);
+                    effect.notify = false;
+                } else {
+                    self.push(entry);
+                }
             }
             Event::System { text, ts } => self.push(Entry::System {
                 time: clock(ts),
@@ -342,6 +368,35 @@ impl App {
                     effect.key_for = Some(name);
                 }
             }
+            Event::LoggedIn { name, token } => {
+                self.logged_in = Some(name);
+                if token.is_some() {
+                    effect.login = Some(token);
+                }
+            }
+            Event::LoggedOut => {
+                self.logged_in = None;
+                self.conversations.clear();
+                self.view = None;
+                effect.login = Some(None);
+            }
+            Event::Conversations { list } => self.conversations = list,
+            Event::Dms { with, events } => {
+                self.view = Some(with.clone());
+                self.dm_entries.clear();
+                self.scroll = 0;
+                for e in events {
+                    self.on_event(e, false);
+                }
+                if self.dm_entries.is_empty() {
+                    self.dm_entries.push(Entry::System {
+                        time: now(),
+                        text: format!(
+                            "Dette er starten på samtalen med {with}. Bare dere to ser den."
+                        ),
+                    });
+                }
+            }
             Event::Pixel { x, y, c } => {
                 if let Some(cell) = self.canvas.get_mut(y as usize * CANVAS_W + x as usize) {
                     *cell = c;
@@ -368,7 +423,9 @@ impl App {
         let text = std::mem::take(&mut self.input).trim().to_string();
         self.tab = None;
         self.history_pos = None;
-        if !text.is_empty() && self.history.last() != Some(&text) {
+        // Passord skal aldri ligge i historikken.
+        let secret = text.starts_with("/logginn ") || text.starts_with("/registrer ");
+        if !text.is_empty() && !secret && self.history.last() != Some(&text) {
             self.history.push(text.clone());
         }
         self.unseen = 0;

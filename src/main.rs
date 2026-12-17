@@ -65,7 +65,13 @@ async fn main() -> anyhow::Result<()> {
     let history = std::env::var("CHAT_HISTORY").unwrap_or_else(|_| "chat-historikk.jsonl".into());
     let hub = Hub::with_history(std::path::Path::new(&history))?;
     println!("Historikk lagres i {history}.");
-    let mut hub = hub;
+    let users = std::env::var("CHAT_USERS").unwrap_or_else(|_| "brukere.json".into());
+    let dms = std::env::var("CHAT_DMS").unwrap_or_else(|_| "dm.jsonl".into());
+    let mut hub = hub.with_accounts(std::path::Path::new(&users), std::path::Path::new(&dms))?;
+    println!(
+        "{} brukerkontoer i {users}, DM-er i {dms}.",
+        hub.account_count()
+    );
     match std::env::var("ANTHROPIC_API_KEY") {
         Ok(key) if !key.trim().is_empty() => {
             let bot =

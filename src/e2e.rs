@@ -59,6 +59,18 @@ impl Identity {
         Self { secret, public }
     }
 
+    /// Gjenoppretter et lagret nøkkelpar, så krypterte meldinger kan leses på tvers av økter.
+    pub fn from_secret(secret: [u8; 32]) -> Self {
+        let secret = StaticSecret::from(secret);
+        let public = PublicKey::from(&secret);
+        Self { secret, public }
+    }
+
+    /// Den hemmelige nøkkelen, for lagring på egen maskin. Del den aldri.
+    pub fn secret(&self) -> [u8; 32] {
+        self.secret.to_bytes()
+    }
+
     pub fn public(&self) -> [u8; 32] {
         self.public.to_bytes()
     }
