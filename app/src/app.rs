@@ -123,6 +123,9 @@ pub struct ChatApp {
     old_server: bool,
     /// Koble til igjen automatisk hvis forbindelsen faller.
     reconnect: bool,
+    /// Hvorfor siste tilkobling feilet. Står til vi er koblet til igjen,
+    /// så hovedvinduet kan si hva som er galt mens det prøver på nytt.
+    last_error: Option<String>,
     last_attempt: f64,
 
     auth: Auth,
@@ -184,6 +187,7 @@ impl ChatApp {
             waiting_login: false,
             old_server: false,
             reconnect: false,
+            last_error: None,
             last_attempt: 0.0,
             auth: Auth::Login,
             name: String::new(),
@@ -238,6 +242,7 @@ impl ChatApp {
             match msg {
                 NetMsg::Connected(label) => {
                     self.old_server = false;
+                    self.last_error = None;
                     self.connected = true;
                     self.connecting = false;
                     self.label = label;
@@ -259,7 +264,8 @@ impl ChatApp {
                     self.last_attempt = now;
                     self.chat.reset();
                     if !reason.is_empty() {
-                        self.notice = Some(reason.clone());
+                        self.notice = Some(friendly_error(&reason));
+                        self.last_error = Some(reason.clone());
                     }
                     if self.screen == Screen::Main && self.reconnect {
                         if let Some(t) = config::token(&self.server) {
@@ -815,6 +821,9 @@ impl ChatApp {
                     );
                 });
         }
+        if self.reconnect && !self.connected {
+            self.offline_banner(ui);
+        }
         self.hint_bar(ui);
         self.sidebar(ui);
         match self.chat.view.clone() {
@@ -833,6 +842,56 @@ impl ChatApp {
                 View::Friends => self.friends_view(ui),
                 view => self.chat_view(ui, &view),
             });
+    }
+
+    /// Stripe øverst mens appen ikke er koblet til: hva som er galt, når den
+    /// prøver igjen, og knapper for å prøve nå eller velge en annen server.
+    fn offline_banner(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let now = ui.input(|i| i.time);
+        let (mut retry, mut change) = (false, false);
+        egui::Panel::top("offline")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::alpha(c.err, 34))
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ui, |ui| {
+                let text = match &self.last_error {
+                    Some(err) => {
+                        let wait = (3.0 - (now - self.last_attempt)).max(0.0).ceil();
+                        let when = if self.connecting {
+                            "prøver igjen nå …".to_string()
+                        } else {
+                            format!("prøver igjen om {wait:.0} s")
+                        };
+                        format!("[!] {}  ·  {when}", friendly_error(err))
+                    }
+                    None => format!("[..] kobler til {} …", self.server),
+                };
+                // Knappene først (til høyre), teksten bryter i plassen som er igjen.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    change = tbtn(ui, "bytt server", false).clicked();
+                    retry = tbtn(ui, "prøv nå", false).clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let label =
+                            ui.add(egui::Label::new(RichText::new(text).color(c.err)).wrap());
+                        if let Some(err) = &self.last_error {
+                            label.on_hover_text(err);
+                        }
+                    });
+                });
+            });
+        if retry && !self.connecting {
+            self.start_connect();
+        }
+        if change {
+            self.reconnect = false;
+            self.screen = Screen::Login;
+            self.notice = self.last_error.as_deref().map(friendly_error);
+            self.net.disconnect();
+        }
     }
 
     /// Hurtigtastene nederst, som i en terminalapp.
@@ -2713,6 +2772,41 @@ impl ChatApp {
                 ui.ctx()
                     .request_repaint_after(Duration::from_secs(secs as u64));
             });
+    }
+}
+
+/// Gjør en tilkoblingsfeil om til noe man forstår, med råteksten som reserve.
+fn friendly_error(raw: &str) -> String {
+    let addr = raw
+        .strip_prefix("Fikk ikke koblet til ")
+        .and_then(|r| r.split_once(": "))
+        .map(|(a, _)| a.to_string());
+    let lower = raw.to_lowercase();
+    let local = addr
+        .as_deref()
+        .is_some_and(|a| a.contains("127.0.0.1") || a.contains("localhost"));
+    match addr {
+        Some(a) if lower.contains("refused") && local => format!(
+            "Serveren kjører ikke på denne maskinen ({a}). Start den med «Start chat-server.command»."
+        ),
+        Some(a) if lower.contains("refused") => {
+            format!("Ingen chat-server svarer på {a}. Kjører den?")
+        }
+        Some(a)
+            if lower.contains("fant ingen adresse")
+                || lower.contains("lookup")
+                || lower.contains("nodename") =>
+        {
+            format!("Fant ikke {a}. Sjekk adressen og internettforbindelsen.")
+        }
+        Some(a)
+            if lower.contains("tidsavbrudd")
+                || lower.contains("timed out")
+                || lower.contains("ingen svar") =>
+        {
+            format!("{a} svarer ikke. Serveren eller tunnelen er kanskje av.")
+        }
+        _ => raw.to_string(),
     }
 }
 

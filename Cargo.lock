@@ -4341,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "rust-chat"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4365,7 +4365,7 @@ dependencies = [
 
 [[package]]
 name = "rust-chat-app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "chrono",

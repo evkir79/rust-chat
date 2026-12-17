@@ -1,6 +1,6 @@
 [package]
 name = "rust-chat-app"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Skrivebordsappen til rust-chat, laget med egui"
 

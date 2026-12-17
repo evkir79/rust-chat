@@ -41,6 +41,7 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med en skrivebordsa
 - Gammel modus: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
 
 ## Status
+v0.6.1 (2026-12-17): rød stripe øverst i hovedvinduet mens appen ikke er koblet til (`offline_banner`, `last_error`, `friendly_error`): forklarer feilen, teller ned til neste forsøk, knapper «prøv nå» og «bytt server».
 v0.6.0 (2026-12-17): talechat per rom (`/tale`, ADPCM over `/v`, cpal i appen), offentlig server som standard (`PUBLIC_SERVER`, velg offentlig/lokal/annen på innloggingen), alle kommandoer virker i appen (`/emsg`, `/bilde`, dra-og-slipp, tre på rad-brett, `/nøkkel`, `/tema`, `/avslutt`), forslagsliste over feltet, kommandolista flyttet til `src/commands.rs`.
 v0.5.0 (2026-12-17): appen redesignet som «terminal-noir» (fosforpaletter, CRT-lag, IRC-logg med skrivemaskin, boot-innlogging, ASCII-profilkort, Ctrl+K-palett). ~0 % CPU og ~40 MB i ro. Medlemslista viser hvert navn én gang.
 v0.4.1 (2026-12-17): appen henger ikke lenger på «Kobler til …» ved feil innlogging, henter profilkort først etter innlogging, og viser en stripe når serveren er eldre enn v0.4.0 (svarer «Ukjent kommando /kort»).
