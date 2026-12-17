@@ -46,11 +46,30 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
 
 Ferdige programmer for Windows, Mac og Linux ligger under [Releases](https://github.com/evkir79/rust-chat/releases/latest).
 
-**Windows:** last ned `rust-chat-client-windows-x64.exe` og dobbeltklikk. Klienten spør etter serveradressen; skriv f.eks. `192.168.10.213` (porten 8080 legges til automatisk). Viser Windows «Windows beskyttet PC-en», trykk **Mer info → Kjør likevel**: filen er ikke signert.
+### Windows
 
-**Mac:** last ned `rust-chat-client-macos-arm64`, og kjør `chmod +x` og `xattr -d com.apple.quarantine` på filen før du starter den.
+1. Last ned `rust-chat-client-windows-x64.exe`.
+2. Dobbeltklikk. Klienten spør etter serveradressen; skriv f.eks. `192.168.10.213` (porten 8080 legges til automatisk).
+
+Siden programmet ikke er signert, viser Windows en advarsel første gang. Det er normalt for en liten app som ikke er kjøpt kodesertifikat for — den er ikke farlig.
+
+- **«Windows beskyttet PC-en din» (SmartScreen):** trykk **Mer info**, og så **Kjør likevel**. Appen starter. Dette trenger du bare gjøre første gang.
+- **Får du ingen «Kjør likevel»-knapp?** Da har PC-en **Smart App Control** slått på, en strengere kontroll som blokkerer alle usignerte programmer helt. Du har tre valg:
+  - **Enklest:** be om Linux- eller Mac-versjonen i stedet, eller kjør Windows-versjonen gjennom [WSL](https://learn.microsoft.com/windows/wsl/) (Linux inni Windows) — der gjelder ikke Smart App Control.
+  - Eller slå Smart App Control av selv under **Windows-sikkerhet → App- og nettleserkontroll → Innstillinger for Smart App Control**. Merk at den ikke kan slås på igjen uten å installere Windows på nytt, så gjør dette bare hvis du vet hva du gjør.
+  - En signert versjon (via kodesignering eller Microsoft Store) er på veikartet og vil fjerne advarselen helt.
 
 Adressen kan også gis direkte: `rust-chat-client-windows-x64.exe 192.168.10.213`.
+
+### Mac
+
+Last ned `rust-chat-client-macos-arm64`, og kjør dette før du starter den:
+
+```bash
+chmod +x rust-chat-client-macos-arm64
+xattr -d com.apple.quarantine rust-chat-client-macos-arm64
+./rust-chat-client-macos-arm64 192.168.10.213
+```
 
 ## Kjør fra kildekoden
 

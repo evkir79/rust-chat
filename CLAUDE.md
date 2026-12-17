@@ -32,7 +32,7 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient.
 - Gammel modus: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
 
 ## Status
-v0.3.1 (2026-12-17, med kommandomeny): alt fra «100× kulere»-lista er bygget: rom, historikk, /msg, /emsg, /me, skriver-indikator, nevninger med pip, temaer, animert intro, markdown, emoji, rulling, Tab, terninger, tre på rad, bilder, tegnebrett, Claude-bot, spamgrense, lasttest (1000 klienter, 638k leveringer/s). Neste: SSH-tilgang (vennen på Windows slipper da nedlasting; Smart App Control blokkerer usignerte exe-filer), passord, graceful shutdown. Uutgitt: faste brukere + lagrede DM-er.
+v0.3.2 (2026-12-17): faste brukere (/registrer, /logginn) med argon2id-hash og automatisk innlogging, lagrede DM-er (/dm) med uleste og offline-levering, Windows-nedlastingsguide. Tidligere (v0.3.1): rom, historikk, /msg, /emsg, /me, skriver-indikator, nevninger med pip, temaer, animert intro, markdown, emoji, rulling, Tab, terninger, tre på rad, bilder, tegnebrett, Claude-bot, kommandomeny, spamgrense, lasttest (1000 klienter, 638k leveringer/s). Neste: signering/Microsoft Store (usignert exe blokkeres av Smart App Control), graceful shutdown.
 
 ## Tokensparing
 - Ikke les `target/` eller `Cargo.lock`.
