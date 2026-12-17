@@ -1,4 +1,6 @@
-//! Vinduet: innlogging, sidepaneler, chat, venner og profilredigering.
+//! Vinduet, i «terminal-noir»: statuslinje øverst, hurtigtaster nederst, og
+//! paneler med rammer der tittelen står i kanten. Ctrl+K åpner en
+//! kommandopalett som hopper til rom, samtaler og handlinger.
 //!
 //! egui tegner hele vinduet på nytt hver gang noe skjer (immediate mode), men
 //! bare da: uten input eller nye meldinger står appen stille og bruker ~0 % CPU.
@@ -7,7 +9,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, TextureHandle, vec2,
+    self, Align, Color32, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Rect, RichText,
+    Sense, Stroke, TextureHandle, UiBuilder, pos2, vec2,
 };
 use rust_chat::config;
 use rust_chat::net::{DEFAULT_ADDR, with_port};
@@ -16,8 +19,8 @@ use rust_chat::protocol::{BANNERS, Card, EFFECTS};
 use crate::card::{self, CardInfo};
 use crate::messages;
 use crate::net::{Net, NetMsg};
-use crate::state::{Chat, View, lower};
-use crate::theme;
+use crate::state::{Chat, Kind, View, lower};
+use crate::theme::{self, mono, p};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Screen {
@@ -47,6 +50,33 @@ struct Editor {
     original_color: String,
 }
 
+/// Kommandopaletten (Ctrl+K).
+#[derive(Default)]
+struct Palette {
+    query: String,
+    selected: usize,
+}
+
+/// Et valg i kommandopaletten.
+struct Item {
+    /// `#`, `@` eller `>`.
+    kind: char,
+    label: String,
+    hint: String,
+    action: Action,
+}
+
+#[derive(Clone)]
+enum Action {
+    Room(String),
+    Dm(String),
+    Friends,
+    Profile,
+    Phosphor(&'static str),
+    Crt,
+    Logout,
+}
+
 pub struct ChatApp {
     net: Net,
     chat: Chat,
@@ -69,23 +99,29 @@ pub struct ChatApp {
     auth: Auth,
     name: String,
     password: String,
+    /// Når innloggingsskjermen ble vist første gang (for oppstartsteksten).
+    boot: Option<f64>,
 
     input: String,
     last_typing: f64,
     textures: HashMap<u64, TextureHandle>,
     show_card: Option<String>,
     editor: Option<Editor>,
-    join_room: Option<String>,
+    palette: Option<Palette>,
     friends_tab: FriendsTab,
     add_friend: String,
     focus_input: bool,
     /// Utviklerhjelp: `RUST_CHAT_SHOT=fil.png` tar et skjermbilde og avslutter.
-    /// `RUST_CHAT_SHOT_VIEW` velger hva som vises (`friends`, `card:navn`, `editor`, `dm:navn`).
+    /// `RUST_CHAT_SHOT_VIEW` velger hva som vises (se [`ChatApp::screenshot`]).
     shot: Option<(String, String, f64)>,
 }
 
 impl ChatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        if let Some(name) = config::setting("fosfor") {
+            theme::set_palette(&name);
+        }
+        theme::set_crt(config::setting("crt").as_deref() != Some("av"));
         theme::fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let net = Net::start(cc.egui_ctx.clone());
@@ -110,12 +146,13 @@ impl ChatApp {
             auth: Auth::Login,
             name: String::new(),
             password: String::new(),
+            boot: None,
             input: String::new(),
             last_typing: 0.0,
             textures: HashMap::new(),
             show_card: None,
             editor: None,
-            join_room: None,
+            palette: None,
             friends_tab: FriendsTab::Online,
             add_friend: String::new(),
             focus_input: true,
@@ -196,15 +233,11 @@ impl ChatApp {
                     notify |= effect.notify;
                     if let Some(token) = effect.token {
                         config::set_token(&self.server, token.as_deref());
-                        match token {
-                            Some(_) => {}
-                            None if self.chat.logged_in.is_none() => {
-                                // Utlogget eller utløpt nøkkel: tilbake til innloggingen.
-                                self.reconnect = false;
-                                self.screen = Screen::Login;
-                                self.net.disconnect();
-                            }
-                            None => {}
+                        if token.is_none() && self.chat.logged_in.is_none() {
+                            // Utlogget eller utløpt nøkkel: tilbake til innloggingen.
+                            self.reconnect = false;
+                            self.screen = Screen::Login;
+                            self.net.disconnect();
                         }
                     }
                     if self.chat.logged_in.is_some() && self.screen == Screen::Login {
@@ -214,12 +247,9 @@ impl ChatApp {
                         self.password.clear();
                         self.notice = None;
                         // Feilmeldinger fra innloggingsforsøkene hører ikke hjemme i chatten.
-                        self.chat
-                            .messages
-                            .retain(|m| m.kind != crate::state::Kind::System);
+                        self.chat.messages.retain(|m| m.kind != Kind::System);
                     } else if self.waiting_login && is_system {
-                        // Feil passord, opptatt navn osv.: vis feilen og slipp knappen,
-                        // så man kan prøve igjen.
+                        // Feil passord, opptatt navn osv.: vis feilen og slipp knappen.
                         self.notice = self.chat.last_system.clone();
                         self.waiting_login = false;
                     }
@@ -239,7 +269,6 @@ impl ChatApp {
                 egui::UserAttentionType::Informational,
             ));
         }
-        // Koble til igjen etter et par sekunder.
         if self.screen == Screen::Main && self.reconnect && !self.connected && !self.connecting {
             if now - self.last_attempt > 3.0 {
                 self.start_connect();
@@ -247,7 +276,6 @@ impl ChatApp {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
-        // Skriver-indikatoren forsvinner av seg selv.
         if !self.chat.typing_now(now).is_empty() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -262,16 +290,23 @@ impl ChatApp {
         }
         match (&self.chat.view, text.starts_with('/')) {
             (View::Dm(peer), false) => {
-                let name = self
-                    .chat
-                    .dm_list()
-                    .into_iter()
-                    .find(|(n, _)| lower(n) == *peer)
-                    .map_or(peer.clone(), |(n, _)| n);
+                let name = self.display_name(peer);
                 self.net.send(format!("/msg {name} {text}"));
             }
             _ => self.net.send(text),
         }
+    }
+
+    /// Navnet slik brukeren skrev det, ut fra navn med små bokstaver.
+    fn display_name(&self, key: &str) -> String {
+        if let Some(c) = self.chat.cards.get(key) {
+            return c.name.clone();
+        }
+        self.chat
+            .dm_list()
+            .into_iter()
+            .find(|(n, _)| lower(n) == key)
+            .map_or_else(|| key.to_string(), |(n, _)| n)
     }
 
     fn open_dm(&mut self, name: &str) {
@@ -283,112 +318,36 @@ impl ChatApp {
         }
     }
 
-    // ── Innlogging ─────────────────────────────────────────────────
-
-    fn login_ui(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        let painter = ui.painter().clone();
-        let t = ui.input(|i| i.time) as f32;
-        // Bakgrunn: sakte skiftende galakse med stjerner.
-        let shift = (t * 0.15).sin() * 0.5 + 0.5;
-        let base = card::banner_colors("galakse", theme::ACCENT);
-        let warm = card::banner_colors("solnedgang", theme::ACCENT);
-        let colors = [
-            theme::mix(base[0], theme::RAIL, 0.3),
-            theme::mix(base[1], warm[1], shift * 0.35),
-            theme::mix(base[2], theme::RAIL, 0.2),
-            theme::mix(base[3], warm[2], (1.0 - shift) * 0.3),
-        ];
-        card::gradient_rect(&painter, rect, 0.0, 0.0, colors);
-        card::draw_effect(&painter, rect, "stjerner", t);
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
-
-        let width = 560.0;
-        let area = egui::Rect::from_center_size(rect.center(), vec2(width, 560.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(0x17, 0x18, 0x1b, 235))
-                .corner_radius(18)
-                .stroke(Stroke::new(1.0, Color32::from_white_alpha(18)))
-                .inner_margin(32)
-                .show(ui, |ui| {
-                    ui.set_width(width - 64.0);
-                    logo(ui);
-                    ui.add_space(4.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "v{} · raskt, lett og laget i Rust",
-                                env!("CARGO_PKG_VERSION")
-                            ))
-                            .color(theme::MUTED),
-                        );
-                    });
-                    ui.add_space(18.0);
-
-                    ui.horizontal(|ui| {
-                        tab(ui, &mut self.auth, Auth::Login, "Logg inn");
-                        tab(ui, &mut self.auth, Auth::Register, "Lag bruker");
-                    });
-                    ui.add_space(12.0);
-
-                    field_label(ui, "SERVER");
-                    input(ui, &mut self.server, "127.0.0.1:8080 eller udp://…", false);
-                    field_label(ui, "BRUKERNAVN");
-                    let name_resp = input(ui, &mut self.name, "f.eks. even", false);
-                    field_label(ui, "PASSORD");
-                    let pw = input(ui, &mut self.password, "minst 6 tegn", true);
-                    let enter = (pw.lost_focus() || name_resp.lost_focus())
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.add_space(14.0);
-
-                    let busy = self.connecting || self.waiting_login;
-                    let label = match (busy, self.auth) {
-                        (true, _) => "Kobler til …",
-                        (false, Auth::Login) => "Logg inn",
-                        (false, Auth::Register) => "Lag bruker og logg inn",
-                    };
-                    let go = ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(
-                                RichText::new(label)
-                                    .size(16.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(theme::ACCENT)
-                            .corner_radius(8)
-                            .min_size(vec2(ui.available_width(), 44.0)),
-                        )
-                        .clicked();
-                    if (go || enter) && !busy {
-                        self.submit_login();
-                    }
-                    ui.add_space(8.0);
-                    ui.vertical_centered(|ui| {
-                        let guest = ui.add_enabled(
-                            !busy,
-                            egui::Button::new(
-                                RichText::new("Fortsett som gjest").color(theme::MUTED),
-                            )
-                            .frame(false),
-                        );
-                        if guest.clicked() {
-                            self.pending_auth = None;
-                            self.screen = Screen::Main;
-                            self.reconnect = true;
-                            self.start_connect();
-                        }
-                    });
-                    if let Some(n) = &self.notice {
-                        ui.add_space(8.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(n).color(theme::DANGER));
-                        });
-                    }
-                });
+    fn open_editor(&mut self) {
+        let Some(me) = &self.chat.me else { return };
+        let info = self.chat.card(&me.name, &me.color);
+        self.editor = Some(Editor {
+            card: info.card.clone(),
+            color: me.color.clone(),
+            original: info.card,
+            original_color: me.color.clone(),
         });
+    }
+
+    fn logout(&mut self) {
+        if self.chat.logged_in.is_some() {
+            self.net.send("/loggut");
+        } else {
+            self.reconnect = false;
+            self.screen = Screen::Login;
+            self.net.disconnect();
+        }
+    }
+
+    fn set_phosphor(&mut self, ctx: &egui::Context, name: &str) {
+        theme::set_palette(name);
+        theme::apply(ctx);
+        config::set_setting("fosfor", name);
+    }
+
+    fn toggle_crt(&mut self) {
+        theme::set_crt(!theme::crt());
+        config::set_setting("crt", if theme::crt() { "på" } else { "av" });
     }
 
     fn submit_login(&mut self) {
@@ -414,31 +373,148 @@ impl ChatApp {
         }
     }
 
+    fn guest(&mut self) {
+        self.pending_auth = None;
+        self.screen = Screen::Main;
+        self.reconnect = true;
+        self.start_connect();
+    }
+
+    // ── Innlogging ─────────────────────────────────────────────────
+
+    fn login_ui(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let rect = ui.max_rect();
+        let now = ui.input(|i| i.time);
+        let boot = *self.boot.get_or_insert(now);
+        let t = (now - boot) as f32;
+        dot_grid(ui.painter(), rect);
+
+        let width = 640.0f32.min(rect.width() - 40.0);
+        let area = Rect::from_center_size(rect.center(), vec2(width, 470.0));
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(area.shrink2(vec2(28.0, 26.0))));
+        logo(&mut ui, 10.5);
+        ui.add_space(12.0);
+
+        // Oppstartsteksten skrives inn linje for linje.
+        let lines = [
+            (
+                c.ok,
+                "[ ok ]",
+                format!("rust-chat v{}", env!("CARGO_PKG_VERSION")),
+            ),
+            (
+                c.ok,
+                "[ ok ]",
+                format!(
+                    "fosfor: {} · crt: {}",
+                    c.name,
+                    if theme::crt() { "på" } else { "av" }
+                ),
+            ),
+            (c.ok, "[ ok ]", "nettverk: tcp → quic (udp)".to_string()),
+            (c.accent, "[ .. ]", "venter på innlogging".to_string()),
+        ];
+        let shown = ((t / 0.18) as usize).min(lines.len());
+        for (color, tag, text) in lines.iter().take(shown) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(*tag).color(*color));
+                ui.label(RichText::new(text).color(c.dim));
+            });
+        }
+        if shown < lines.len() {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            return;
+        }
+        ui.add_space(14.0);
+
+        let busy = self.connecting || self.waiting_login;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("modus    ").color(c.faint));
+            if tbtn(ui, "logg inn", self.auth == Auth::Login).clicked() {
+                self.auth = Auth::Login;
+            }
+            if tbtn(ui, "lag bruker", self.auth == Auth::Register).clicked() {
+                self.auth = Auth::Register;
+            }
+        });
+        ui.add_space(6.0);
+        prompt(
+            &mut ui,
+            "server",
+            &mut self.server,
+            "127.0.0.1:8080 eller udp://…",
+            false,
+        );
+        let n = prompt(&mut ui, "bruker", &mut self.name, "brukernavn", false);
+        let pw = prompt(&mut ui, "passord", &mut self.password, "minst 6 tegn", true);
+        if self.name.is_empty() && !n.has_focus() && !pw.has_focus() && self.notice.is_none() {
+            n.request_focus();
+        }
+        let enter = (pw.lost_focus() || n.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(9.0 * 8.0);
+            let label = match (busy, self.auth) {
+                (true, _) => "kobler til …",
+                (false, Auth::Login) => "logg inn ↵",
+                (false, Auth::Register) => "lag bruker ↵",
+            };
+            let go = big_button(ui, label, !busy);
+            if (go || enter) && !busy {
+                self.submit_login();
+            }
+            ui.add_space(12.0);
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new("fortsett som gjest →").color(c.dim))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                self.guest();
+            }
+        });
+        if let Some(n) = &self.notice {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("[feil]").color(c.err));
+                ui.label(RichText::new(n).color(c.err));
+            });
+        }
+        theme::frame_title(
+            ui.painter(),
+            area,
+            "rust-chat // innlogging",
+            "ctrl+q avslutt",
+            true,
+        );
+    }
+
     // ── Hovedvinduet ───────────────────────────────────────────────
 
     fn main_ui(&mut self, ui: &mut egui::Ui) {
+        let c = p();
         if self.old_server {
             egui::Panel::top("old-server")
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::ACCENT_DARK)
-                        .inner_margin(Margin::symmetric(16, 7)),
+                        .fill(theme::alpha(c.hot, 40))
+                        .inner_margin(Margin::symmetric(14, 5)),
                 )
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("⚠").color(Color32::WHITE));
-                        ui.label(
-                            RichText::new(
-                                "Serveren kjører en eldre versjon. Venner og profilkort virker \
-                                 først når den startes på nytt (Start chat-server.command).",
-                            )
-                            .color(Color32::WHITE),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(
+                            "[!] serveren kjører en eldre versjon: venner og profilkort virker \
+                             først når den startes på nytt (Start chat-server.command)",
+                        )
+                        .color(c.hot),
+                    );
                 });
         }
-        self.rail(ui);
+        self.hint_bar(ui);
         self.sidebar(ui);
         match self.chat.view.clone() {
             View::Room => self.members(ui),
@@ -446,346 +522,405 @@ impl ChatApp {
             View::Friends => {}
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::MAIN))
+            .frame(egui::Frame::NONE.fill(c.bg).inner_margin(Margin {
+                left: 4,
+                right: 4,
+                top: 12,
+                bottom: 8,
+            }))
             .show(ui, |ui| match self.chat.view.clone() {
                 View::Friends => self.friends_view(ui),
                 view => self.chat_view(ui, &view),
             });
-        self.modals(ui.ctx());
     }
 
-    /// Smal stripe helt til venstre: hjem (venner og DM-er), chatten og «bli med i rom».
-    fn rail(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("rail")
-            .exact_size(72.0)
-            .resizable(false)
+    /// Hurtigtastene nederst, som i en terminalapp.
+    fn hint_bar(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        egui::Panel::bottom("hints")
+            .exact_size(24.0)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(theme::RAIL))
+            .frame(
+                egui::Frame::NONE
+                    .fill(c.panel)
+                    .inner_margin(Margin::symmetric(12, 0)),
+            )
             .show(ui, |ui| {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    let home = matches!(self.chat.view, View::Friends | View::Dm(_));
-                    let unread: usize = self
-                        .chat
-                        .conversations
-                        .iter()
-                        .map(|c| c.unread)
-                        .sum::<usize>()
-                        + self.chat.incoming.len();
-                    if rail_button(ui, home, "💬", "Venner og meldinger", unread).clicked() {
-                        self.chat.view = View::Friends;
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (key, what) in [
+                        ("^K", "hopp"),
+                        ("^P", "profil"),
+                        ("^F", "venner"),
+                        ("esc", "lukk"),
+                        ("/hjelp", "kommandoer"),
+                    ] {
+                        ui.label(
+                            RichText::new(format!(" {key} "))
+                                .small()
+                                .color(c.bg)
+                                .background_color(c.dim),
+                        );
+                        ui.label(RichText::new(format!("{what}  ")).small().color(c.dim));
                     }
-                    let sep = ui.allocate_exact_size(vec2(32.0, 10.0), Sense::hover()).0;
-                    ui.painter().line_segment(
-                        [sep.left_center(), sep.right_center()],
-                        Stroke::new(2.0, theme::LINE),
-                    );
-                    if rail_button(ui, self.chat.view == View::Room, "RC", "rust-chat", 0).clicked()
-                    {
-                        self.chat.view = View::Room;
-                        self.focus_input = true;
-                    }
-                    if rail_button(ui, false, "+", "Bli med i eller lag et rom", 0).clicked() {
-                        self.join_room = Some(String::new());
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let crt = if theme::crt() { "crt på" } else { "crt av" };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(crt).small().color(c.dim))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.toggle_crt();
+                        }
+                        ui.label(RichText::new("·").small().color(c.faint));
+                        let names: Vec<&str> = theme::PALETTES.iter().map(|p| p.name).collect();
+                        for name in names.into_iter().rev() {
+                            let sel = c.name == name;
+                            let col = theme::PALETTES
+                                .iter()
+                                .find(|p| p.name == name)
+                                .map_or(c.dim, |p| p.accent);
+                            let txt = if sel {
+                                format!("[{name}]")
+                            } else {
+                                name.to_string()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(txt).small().color(if sel {
+                                        col
+                                    } else {
+                                        c.faint
+                                    }))
+                                    .frame(false),
+                                )
+                                .on_hover_text("fosforfarge")
+                                .clicked()
+                            {
+                                self.set_phosphor(ui.ctx(), name);
+                            }
+                        }
+                        ui.label(RichText::new("fosfor").small().color(c.faint));
+                    });
                 });
             });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let c = p();
         egui::Panel::left("sidebar")
-            .exact_size(244.0)
+            .exact_size(250.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(theme::SIDE))
+            .frame(egui::Frame::NONE.fill(c.bg).inner_margin(Margin {
+                left: 10,
+                right: 4,
+                top: 12,
+                bottom: 8,
+            }))
             .show(ui, |ui| {
                 egui::Panel::bottom("me")
-                    .exact_size(60.0)
                     .show_separator_line(false)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(theme::mix(theme::SIDE, theme::RAIL, 0.6))
-                            .inner_margin(Margin::symmetric(10, 0)),
-                    )
-                    .show(ui, |ui| self.me_panel(ui));
-                header(ui, |ui| {
-                    let title = if self.chat.view == View::Room {
-                        "rust-chat"
-                    } else {
-                        "Hjem"
-                    };
-                    ui.label(RichText::new(title).size(16.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (dot, tip) = if self.connected {
-                            (theme::ONLINE, format!("Tilkoblet {}", self.label))
-                        } else {
-                            (theme::DANGER, "Kobler til …".to_string())
-                        };
-                        let (r, resp) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.0, dot);
-                        resp.on_hover_text(tip);
-                    });
-                });
+                    .frame(egui::Frame::NONE.inner_margin(Margin {
+                        left: 0,
+                        right: 0,
+                        top: 8,
+                        bottom: 0,
+                    }))
+                    .show(ui, |ui| self.me_box(ui));
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
+                        self.rooms_box(ui);
                         ui.add_space(8.0);
-                        if self.chat.view == View::Room {
-                            self.room_list(ui);
-                        } else {
-                            self.dm_list(ui);
+                        self.dms_box(ui);
+                    });
+            });
+    }
+
+    fn rooms_box(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let rooms = self.chat.rooms.clone();
+        let mut join = None;
+        let mut plus = false;
+        boxed(ui, "kanaler", "^K +", self.chat.view == View::Room, |ui| {
+            for r in &rooms {
+                let selected = self.chat.view == View::Room && r.name == self.chat.room;
+                let resp = row(ui, selected, |ui| {
+                    ui.label(RichText::new(if selected { "▶" } else { " " }).color(c.accent));
+                    ui.label(RichText::new(format!("#{}", r.name)).color(if selected {
+                        c.accent
+                    } else {
+                        c.text
+                    }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if r.users > 0 {
+                            ui.label(RichText::new(r.users.to_string()).color(c.faint));
                         }
                     });
-            });
-    }
-
-    fn room_list(&mut self, ui: &mut egui::Ui) {
-        section(ui, "TEKSTKANALER", Some(&mut self.join_room));
-        let rooms = self.chat.rooms.clone();
-        for r in rooms {
-            let selected = r.name == self.chat.room;
-            let resp = row(ui, selected, |ui| {
-                ui.label(RichText::new("#").size(18.0).color(theme::FAINT));
-                ui.label(RichText::new(&r.name).color(if selected {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
-                }));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if r.users > 0 {
-                        ui.label(
-                            RichText::new(r.users.to_string())
-                                .small()
-                                .color(theme::FAINT),
-                        );
-                    }
                 });
-            });
-            if resp.clicked() && !selected {
-                self.net.send(format!("/join {}", r.name));
+                if resp.clicked() {
+                    join = Some(r.name.clone());
+                }
             }
-        }
-    }
-
-    fn dm_list(&mut self, ui: &mut egui::Ui) {
-        let pending = self.chat.incoming.len();
-        let resp = row(ui, self.chat.view == View::Friends, |ui| {
-            ui.label(RichText::new("👥").size(17.0));
-            ui.label(RichText::new("Venner").strong());
-            if pending > 0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    count_badge(ui, pending);
-                });
+            if row(ui, false, |ui| {
+                ui.label(RichText::new(" +").color(c.faint));
+                ui.label(RichText::new("bli med i rom").color(c.faint));
+            })
+            .clicked()
+            {
+                plus = true;
             }
         });
-        if resp.clicked() {
-            self.chat.view = View::Friends;
-        }
-        ui.add_space(8.0);
-        section(ui, "DIREKTEMELDINGER", None);
-        let list = self.chat.dm_list();
-        if list.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new("Ingen samtaler ennå.")
-                        .small()
-                        .color(theme::FAINT),
-                );
-            });
-        }
-        for (name, unread) in list {
-            let selected = self.chat.view == View::Dm(lower(&name));
-            let info = self.chat.card(&name, "");
-            let online = self.chat.cards.get(&lower(&name)).map(|c| c.online);
-            let resp = row(ui, selected, |ui| {
-                card::avatar(ui, 15.0, &info, online, theme::SIDE);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new(&name).color(if unread > 0 {
-                        theme::TEXT
-                    } else {
-                        theme::MUTED
-                    }));
-                    if !info.card.status.is_empty() {
-                        ui.label(RichText::new(&info.card.status).small().color(theme::FAINT));
-                    }
-                });
-                if unread > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        count_badge(ui, unread);
-                    });
-                }
-            });
-            if resp.clicked() {
-                self.open_dm(&name);
+        if let Some(r) = join {
+            if r != self.chat.room {
+                self.net.send(format!("/join {r}"));
             }
+            self.chat.view = View::Room;
+            self.focus_input = true;
+        }
+        if plus {
+            self.palette = Some(Palette {
+                query: "#".into(),
+                selected: 0,
+            });
         }
     }
 
-    fn me_panel(&mut self, ui: &mut egui::Ui) {
+    fn dms_box(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let list = self.chat.dm_list();
+        let online = self.chat.friends.iter().filter(|f| f.online).count();
+        let pending = self.chat.incoming.len();
+        let mut open = None;
+        let mut friends = false;
+        let unread: usize = list.iter().map(|(_, u)| u).sum();
+        let right = if unread > 0 {
+            format!("{unread} nye")
+        } else {
+            String::new()
+        };
+        boxed(ui, "direkte", &right, self.chat.view != View::Room, |ui| {
+            let sel = self.chat.view == View::Friends;
+            if row(ui, sel, |ui| {
+                ui.label(RichText::new(if sel { "▶" } else { " " }).color(c.accent));
+                ui.label(RichText::new("venner").color(if sel { c.accent } else { c.text }));
+                ui.label(RichText::new(format!("{online} på")).small().color(c.ok));
+                if pending > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(" {pending} "))
+                                .color(c.bg)
+                                .background_color(c.hot),
+                        );
+                    });
+                }
+            })
+            .clicked()
+            {
+                friends = true;
+            }
+            if list.is_empty() {
+                ui.label(RichText::new("  ingen samtaler ennå").color(c.faint));
+            }
+            for (name, unread) in &list {
+                let selected = self.chat.view == View::Dm(lower(name));
+                let is_online = self.chat.cards.get(&lower(name)).map(|c| c.online);
+                let resp = row(ui, selected, |ui| {
+                    ui.label(RichText::new(if selected { "▶" } else { " " }).color(c.accent));
+                    let dot = match is_online {
+                        Some(true) => RichText::new("●").color(c.ok),
+                        _ => RichText::new("○").color(c.faint),
+                    };
+                    ui.label(dot);
+                    ui.label(RichText::new(format!("@{name}")).color(if selected {
+                        c.accent
+                    } else if *unread > 0 {
+                        c.text
+                    } else {
+                        c.dim
+                    }));
+                    if *unread > 0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(" {unread} "))
+                                    .color(c.bg)
+                                    .background_color(c.accent),
+                            );
+                        });
+                    }
+                });
+                if resp.clicked() {
+                    open = Some(name.clone());
+                }
+            }
+        });
+        if friends {
+            self.chat.view = View::Friends;
+        }
+        if let Some(n) = open {
+            self.open_dm(&n);
+        }
+    }
+
+    fn me_box(&mut self, ui: &mut egui::Ui) {
+        let c = p();
         let Some(me) = self.chat.me.clone() else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Kobler til …").color(theme::MUTED));
+            boxed(ui, "deg", "", false, |ui| {
+                let dots = ".".repeat(((ui.input(|i| i.time) * 3.0) as usize) % 4);
+                ui.label(RichText::new(format!("kobler til{dots}")).color(c.dim));
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
             });
             return;
         };
-        ui.horizontal_centered(|ui| {
-            let info = self.chat.card(&me.name, &me.color);
-            if card::avatar(
-                ui,
-                17.0,
-                &info,
-                Some(self.connected),
-                theme::mix(theme::SIDE, theme::RAIL, 0.6),
-            )
-            .clicked()
-            {
-                self.show_card = Some(me.name.clone());
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(2.0);
-                ui.label(RichText::new(&me.name).strong());
-                let sub = if self.chat.logged_in.is_none() {
-                    "Gjest".to_string()
-                } else if info.card.status.is_empty() {
-                    "Pålogget".to_string()
-                } else {
-                    info.card.status.clone()
-                };
-                ui.label(RichText::new(sub).small().color(theme::MUTED));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let logout = ui
-                    .add(egui::Button::new(RichText::new("⏻").size(16.0)).frame(false))
-                    .on_hover_text(if self.chat.logged_in.is_some() {
-                        "Logg ut"
-                    } else {
-                        "Koble fra"
-                    });
-                if logout.clicked() {
-                    if self.chat.logged_in.is_some() {
-                        self.net.send("/loggut");
-                    } else {
-                        self.reconnect = false;
-                        self.screen = Screen::Login;
-                        self.net.disconnect();
-                    }
-                }
-                let edit = ui
-                    .add(egui::Button::new(RichText::new("⚙").size(16.0)).frame(false))
-                    .on_hover_text("Rediger profil");
-                if edit.clicked() {
-                    self.open_editor();
-                }
-            });
-        });
-    }
-
-    fn open_editor(&mut self) {
-        let Some(me) = &self.chat.me else { return };
         let info = self.chat.card(&me.name, &me.color);
-        self.editor = Some(Editor {
-            card: info.card.clone(),
-            color: me.color.clone(),
-            original: info.card,
-            original_color: me.color.clone(),
+        let mut edit = false;
+        let mut out = false;
+        let mut show = false;
+        let right = if self.chat.logged_in.is_some() {
+            "konto"
+        } else {
+            "gjest"
+        };
+        boxed(ui, "deg", right, false, |ui| {
+            ui.horizontal(|ui| {
+                if card::avatar(ui, 36.0, &info, Some(self.connected)).clicked() {
+                    show = true;
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(&me.name).color(theme::named(&me.color)));
+                    let sub = if info.card.status.is_empty() {
+                        if self.connected {
+                            "pålogget"
+                        } else {
+                            "frakoblet"
+                        }
+                        .to_string()
+                    } else {
+                        info.card.status.clone()
+                    };
+                    ui.label(RichText::new(sub).small().color(c.dim));
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if tbtn(ui, "profil", false).clicked() {
+                    edit = true;
+                }
+                if tbtn(
+                    ui,
+                    if self.chat.logged_in.is_some() {
+                        "logg ut"
+                    } else {
+                        "koble fra"
+                    },
+                    false,
+                )
+                .clicked()
+                {
+                    out = true;
+                }
+            });
         });
+        if show {
+            self.show_card = Some(me.name.clone());
+        }
+        if edit {
+            self.open_editor();
+        }
+        if out {
+            self.logout();
+        }
     }
 
     fn members(&mut self, ui: &mut egui::Ui) {
+        let c = p();
         egui::Panel::right("members")
-            .exact_size(244.0)
+            .exact_size(240.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(theme::SIDE))
+            .frame(egui::Frame::NONE.fill(c.bg).inner_margin(Margin {
+                left: 4,
+                right: 10,
+                top: 12,
+                bottom: 8,
+            }))
             .show(ui, |ui| {
-                header(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("Her nå — {}", self.chat.users.len()))
-                            .small()
-                            .strong()
-                            .color(theme::MUTED),
-                    );
-                });
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        ui.add_space(6.0);
-                        let users = self.chat.users.clone();
-                        for u in users {
-                            let info = self.chat.card(&u.name, &u.color);
-                            let friend = self.chat.is_friend(&u.name);
-                            let resp = row(ui, false, |ui| {
-                                card::avatar(ui, 16.0, &info, Some(true), theme::SIDE);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&u.name)
-                                                .color(theme::named(&u.color))
-                                                .strong(),
-                                        );
-                                        if u.name == rust_chat::bot::BOT_NAME {
-                                            messages::badge(ui, "BOT", theme::ACCENT);
-                                        } else if friend {
-                                            ui.label(
-                                                RichText::new("★").small().color(theme::ACCENT),
-                                            );
-                                        }
-                                    });
-                                    if !info.card.status.is_empty() {
-                                        ui.label(
-                                            RichText::new(&info.card.status)
-                                                .small()
-                                                .color(theme::MUTED),
-                                        );
+                let users = self.chat.users.clone();
+                let mut open = None;
+                let n = users.len().to_string();
+                boxed(ui, "her nå", &n, false, |ui| {
+                    for u in &users {
+                        let info = self.chat.card(&u.name, &u.color);
+                        let friend = self.chat.is_friend(&u.name);
+                        let resp = row(ui, false, |ui| {
+                            card::avatar(ui, 26.0, &info, Some(true));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&u.name).color(theme::named(&u.color)));
+                                    if u.name == rust_chat::bot::BOT_NAME {
+                                        ui.label(RichText::new("[bot]").small().color(c.hot));
+                                    } else if friend {
+                                        ui.label(RichText::new("★").small().color(c.accent));
                                     }
                                 });
+                                if !info.card.status.is_empty() {
+                                    ui.label(RichText::new(&info.card.status).small().color(c.dim));
+                                }
                             });
-                            if resp.clicked() {
-                                self.show_card = Some(u.name.clone());
-                            }
+                        });
+                        if resp.clicked() {
+                            open = Some(u.name.clone());
                         }
-                    });
+                    }
+                });
+                if let Some(n) = open {
+                    self.show_card = Some(n);
+                }
             });
     }
 
     /// I en DM vises profilkortet til den andre på høyre side.
     fn dm_profile(&mut self, ui: &mut egui::Ui, peer: &str) {
+        let c = p();
         egui::Panel::right("dm-profile")
-            .exact_size(300.0)
+            .exact_size(310.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(theme::SIDE).inner_margin(14))
+            .frame(egui::Frame::NONE.fill(c.bg).inner_margin(Margin {
+                left: 6,
+                right: 14,
+                top: 14,
+                bottom: 8,
+            }))
             .show(ui, |ui| {
-                let info = self.chat.card(peer, "");
-                let name = if info.name.is_empty() {
-                    peer.to_string()
-                } else {
-                    info.name.clone()
-                };
+                let name = self.display_name(peer);
+                let info = self.chat.card(&name, "");
                 let info = CardInfo { name, ..info };
-                if card::draw_card(ui, &info, 268.0) {
-                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                let w = ui.available_width();
+                if card::draw_card(ui, &info, w) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
                 }
-                ui.add_space(10.0);
-                self.friend_button(ui, &info.name, 272.0);
+                ui.add_space(12.0);
+                self.friend_button(ui, &info.name);
             });
     }
 
     /// «Legg til venn», «Godta» eller «Venner ✓», alt etter hvor dere står.
-    fn friend_button(&mut self, ui: &mut egui::Ui, name: &str, width: f32) {
+    fn friend_button(&mut self, ui: &mut egui::Ui, name: &str) {
         if self.chat.logged_in.is_none() || name.eq_ignore_ascii_case(self.chat.my_name()) {
             return;
         }
-        let registered = self
+        if !self
             .chat
             .cards
             .get(&lower(name))
-            .is_some_and(|c| c.registered);
-        if !registered {
+            .is_some_and(|c| c.registered)
+        {
             return;
         }
         let incoming = self
@@ -798,321 +933,274 @@ impl ChatApp {
             .outgoing
             .iter()
             .any(|n| n.eq_ignore_ascii_case(name));
-        let (text, fill, cmd) = if self.chat.is_friend(name) {
-            ("Venner ✓ (fjern)", theme::FIELD, format!("/uvenn {name}"))
+        let (text, cmd) = if self.chat.is_friend(name) {
+            ("venner ✓  ·  fjern", format!("/uvenn {name}"))
         } else if incoming {
-            (
-                "Godta venneforespørsel",
-                theme::ONLINE,
-                format!("/venn {name}"),
-            )
+            ("godta venneforespørsel", format!("/venn {name}"))
         } else if outgoing {
-            (
-                "Forespørsel sendt (angre)",
-                theme::FIELD,
-                format!("/uvenn {name}"),
-            )
+            ("forespørsel sendt  ·  angre", format!("/uvenn {name}"))
         } else {
-            ("Legg til venn", theme::ONLINE, format!("/venn {name}"))
+            ("+ legg til venn", format!("/venn {name}"))
         };
-        if wide_button(ui, text, fill, width).clicked() {
+        if tbtn(ui, text, incoming).clicked() {
             self.net.send(cmd);
         }
     }
 
     fn chat_view(&mut self, ui: &mut egui::Ui, view: &View) {
-        let title = match view {
-            View::Dm(peer) => {
-                let info = self.chat.card(peer, "");
-                format!(
-                    "@ {}",
-                    if info.name.is_empty() {
-                        peer.clone()
-                    } else {
-                        info.name
-                    }
-                )
-            }
-            _ => format!("# {}", self.chat.room),
+        let c = p();
+        let full = ui.max_rect();
+        let (title, right) = match view {
+            View::Dm(peer) => (
+                format!("@{}", self.display_name(peer)),
+                "privat".to_string(),
+            ),
+            _ => (
+                format!("#{}", self.chat.room),
+                format!("{} her", self.chat.users.len()),
+            ),
         };
-        header(ui, |ui| {
-            ui.label(RichText::new(title).size(16.0).strong());
-            if let View::Room = view {
-                ui.label(RichText::new("·").color(theme::FAINT));
-                ui.label(
-                    RichText::new("Skriv /hjelp for kommandoer")
-                        .small()
-                        .color(theme::MUTED),
-                );
-            }
-        });
+        let input_h = 64.0;
+        let log_rect = Rect::from_min_max(
+            full.min + vec2(0.0, 6.0),
+            pos2(full.right(), full.bottom() - input_h - 8.0),
+        );
+        let input_rect = Rect::from_min_max(pos2(full.left(), full.bottom() - input_h), full.max);
 
-        // Inndatafeltet nederst.
-        egui::Panel::bottom("input")
-            .frame(egui::Frame::NONE.fill(theme::MAIN).inner_margin(Margin {
-                left: 16,
-                right: 16,
-                top: 0,
-                bottom: 18,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                let now = ui.input(|i| i.time);
-                let typing = self.chat.typing_now(now);
-                let line = match typing.len() {
-                    0 => String::new(),
-                    1 => format!("{} skriver …", typing[0]),
-                    2 => format!("{} og {} skriver …", typing[0], typing[1]),
-                    n => format!("{n} personer skriver …"),
+        // Loggen.
+        let mut log = ui.new_child(UiBuilder::new().max_rect(log_rect.shrink2(vec2(2.0, 12.0))));
+        let clicked = egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .id_salt(("msgs", view_key(view)))
+            .show(&mut log, |ui| {
+                let msgs: &[crate::state::Msg] = match view {
+                    View::Dm(peer) => self.chat.dms.get(peer).map_or(&[][..], |v| v.as_slice()),
+                    _ => &self.chat.messages,
                 };
-                ui.label(RichText::new(line).small().color(theme::MUTED));
-                let hint = match view {
-                    View::Dm(peer) => {
-                        let info = self.chat.card(peer, "");
-                        format!(
-                            "Melding til @{}",
-                            if info.name.is_empty() {
-                                peer
-                            } else {
-                                &info.name
-                            }
-                        )
-                    }
-                    _ => format!("Melding i #{}", self.chat.room),
-                };
-                let resp = egui::Frame::NONE
-                    .fill(theme::FIELD)
-                    .corner_radius(10)
-                    .inner_margin(Margin::symmetric(14, 11))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.input)
-                                .hint_text(RichText::new(hint).color(theme::FAINT))
-                                .frame(egui::Frame::NONE)
-                                .font(egui::FontId::proportional(15.5))
-                                .desired_width(f32::INFINITY)
-                                .char_limit(1000)
-                                .id(Id::unique("chat-input")),
-                        )
-                    })
-                    .inner;
-                if resp.changed()
-                    && !self.input.is_empty()
-                    && !self.input.starts_with('/')
-                    && *view == View::Room
-                    && now - self.last_typing > 3.0
-                {
-                    self.last_typing = now;
-                    self.net.send("/typing");
+                if msgs.is_empty() {
+                    empty_state(ui, view);
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.send_input();
-                }
-                if self.focus_input
-                    && self.show_card.is_none()
-                    && self.editor.is_none()
-                    && self.join_room.is_none()
-                {
-                    resp.request_focus();
-                    self.focus_input = false;
-                }
-            });
+                messages::list(ui, msgs, &self.chat, &mut self.textures)
+            })
+            .inner;
+        if let Some(name) = clicked {
+            self.show_card = Some(name);
+        }
+        theme::frame_title(ui.painter(), log_rect, &title, &right, true);
 
-        // Meldingene.
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::MAIN))
-            .show(ui, |ui| {
-                let clicked = egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .stick_to_bottom(true)
-                    .id_salt(("msgs", view_key(view)))
-                    .show(ui, |ui| {
-                        let msgs: &[crate::state::Msg] = match view {
-                            View::Dm(peer) => {
-                                self.chat.dms.get(peer).map_or(&[][..], |v| v.as_slice())
-                            }
-                            _ => &self.chat.messages,
-                        };
-                        if msgs.is_empty() {
-                            empty_state(ui, view);
-                        }
-                        messages::list(ui, msgs, &self.chat, &mut self.textures)
-                    })
-                    .inner;
-                if let Some(name) = clicked {
-                    self.show_card = Some(name);
-                }
-            });
+        // Inndatafeltet, som en ledetekst.
+        let now = ui.input(|i| i.time);
+        let typing = self.chat.typing_now(now);
+        let typing_line = match typing.len() {
+            0 => String::new(),
+            1 => format!("{} skriver", typing[0]),
+            2 => format!("{} og {} skriver", typing[0], typing[1]),
+            n => format!("{n} skriver"),
+        };
+        let me = self.chat.my_name().to_string();
+        let place = match view {
+            View::Dm(peer) => format!("@{}", self.display_name(peer)),
+            _ => format!("#{}", self.chat.room),
+        };
+        let prompt_title = format!(
+            "{}@{}",
+            if me.is_empty() { "gjest" } else { &me },
+            place.trim_start_matches(['#', '@'])
+        );
+        let mut inp = ui.new_child(UiBuilder::new().max_rect(input_rect.shrink2(vec2(14.0, 14.0))));
+        let resp = inp
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("›").font(mono(16.0)).color(c.accent));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.input)
+                        .hint_text(
+                            RichText::new(format!("melding til {place}, eller /kommando"))
+                                .color(c.faint),
+                        )
+                        .frame(egui::Frame::NONE)
+                        .font(mono(14.5))
+                        .desired_width(f32::INFINITY)
+                        .char_limit(1000)
+                        .id(Id::unique("chat-input")),
+                )
+            })
+            .inner;
+        let focused = resp.has_focus();
+        let dots = ".".repeat(((now * 3.0) as usize) % 4);
+        let right = if typing_line.is_empty() {
+            String::new()
+        } else {
+            format!("{typing_line}{dots}")
+        };
+        theme::frame_title(ui.painter(), input_rect, &prompt_title, &right, focused);
+        if focused {
+            theme::glow(ui.painter(), input_rect, theme::alpha(c.accent, 120));
+        }
+        if resp.changed()
+            && !self.input.is_empty()
+            && !self.input.starts_with('/')
+            && *view == View::Room
+            && now - self.last_typing > 3.0
+        {
+            self.last_typing = now;
+            self.net.send("/typing");
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.send_input();
+        }
+        if self.focus_input && !self.modal_open() {
+            resp.request_focus();
+            self.focus_input = false;
+        }
+    }
+
+    fn modal_open(&self) -> bool {
+        self.show_card.is_some() || self.editor.is_some() || self.palette.is_some()
     }
 
     fn friends_view(&mut self, ui: &mut egui::Ui) {
-        header(ui, |ui| {
-            ui.label(RichText::new("👥 Venner").size(16.0).strong());
-            ui.add_space(10.0);
-            let pending = self.chat.incoming.len() + self.chat.outgoing.len();
+        let c = p();
+        let full = ui.max_rect().shrink2(vec2(0.0, 0.0));
+        let frame = Rect::from_min_max(full.min + vec2(0.0, 6.0), full.max);
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(frame.shrink2(vec2(18.0, 18.0))));
+        let pending = self.chat.incoming.len() + self.chat.outgoing.len();
+        ui.horizontal(|ui| {
             for (t, label) in [
-                (FriendsTab::Online, "Pålogget".to_string()),
-                (FriendsTab::All, "Alle".to_string()),
+                (FriendsTab::Online, "pålogget".to_string()),
+                (FriendsTab::All, "alle".to_string()),
                 (
                     FriendsTab::Pending,
                     if pending > 0 {
-                        format!("Ventende ({pending})")
+                        format!("ventende {pending}")
                     } else {
-                        "Ventende".into()
+                        "ventende".into()
                     },
                 ),
+                (FriendsTab::Add, "+ legg til".to_string()),
             ] {
-                let sel = self.friends_tab == t;
-                let b = egui::Button::new(RichText::new(label).color(if sel {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
-                }))
-                .fill(if sel {
-                    theme::SELECTED
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .corner_radius(6);
-                if ui.add(b).clicked() {
+                if tbtn(ui, &label, self.friends_tab == t).clicked() {
                     self.friends_tab = t;
                 }
             }
-            let add = self.friends_tab == FriendsTab::Add;
-            let b = egui::Button::new(RichText::new("Legg til venn").strong().color(if add {
-                theme::ONLINE
-            } else {
-                Color32::WHITE
-            }))
-            .fill(if add {
-                Color32::TRANSPARENT
-            } else {
-                theme::ONLINE
-            })
-            .corner_radius(6);
-            if ui.add(b).clicked() {
-                self.friends_tab = FriendsTab::Add;
-            }
         });
-        egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
-            if self.chat.logged_in.is_none() {
-                ui.label(RichText::new("Venner krever en bruker.").size(18.0).strong());
-                ui.label(RichText::new("Logg ut og lag en bruker for å legge til venner, få lagrede meldinger og et eget profilkort.").color(theme::MUTED));
-                return;
-            }
-            match self.friends_tab {
-                FriendsTab::Add => {
-                    ui.label(RichText::new("LEGG TIL VENN").strong());
-                    ui.label(RichText::new("Skriv brukernavnet til en registrert bruker.").color(theme::MUTED));
+        ui.add_space(12.0);
+        let total = self.chat.friends.len();
+        let online = self.chat.friends.iter().filter(|f| f.online).count();
+        theme::frame_title(
+            ui.painter(),
+            frame,
+            "venner",
+            &format!("{online}/{total} pålogget"),
+            true,
+        );
+
+        if self.chat.logged_in.is_none() {
+            ui.label(RichText::new("[!] venner krever en bruker").color(c.hot));
+            ui.label(RichText::new("logg ut og lag en bruker for å legge til venner, få lagrede meldinger og et eget profilkort.").color(c.dim));
+            return;
+        }
+        match self.friends_tab {
+            FriendsTab::Add => {
+                ui.label(
+                    RichText::new("skriv brukernavnet til en registrert bruker:").color(c.dim),
+                );
+                ui.add_space(6.0);
+                let r = prompt(&mut ui, "venn", &mut self.add_friend, "brukernavn", false);
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                let send = ui
+                    .horizontal(|ui| {
+                        ui.add_space(9.0 * 8.0);
+                        big_button(ui, "send forespørsel ↵", !self.add_friend.trim().is_empty())
+                    })
+                    .inner;
+                if (send || enter) && !self.add_friend.trim().is_empty() {
+                    self.net.send(format!("/venn {}", self.add_friend.trim()));
+                    self.add_friend.clear();
+                }
+                if let Some(s) = &self.chat.last_system {
                     ui.add_space(8.0);
-                    let send = egui::Frame::NONE
-                        .fill(theme::RAIL)
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.add_friend)
-                                        .hint_text("brukernavn")
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(ui.available_width() - 190.0),
-                                );
-                                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let b = ui.add_enabled(
-                                    !self.add_friend.trim().is_empty(),
-                                    egui::Button::new(RichText::new("Send forespørsel").strong().color(Color32::WHITE))
-                                        .fill(theme::ACCENT)
-                                        .corner_radius(6),
-                                );
-                                enter || b.clicked()
-                            })
-                            .inner
-                        })
-                        .inner;
-                    if send && !self.add_friend.trim().is_empty() {
-                        self.net.send(format!("/venn {}", self.add_friend.trim()));
-                        self.add_friend.clear();
-                    }
-                    if let Some(s) = &self.chat.last_system {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(s).color(theme::MUTED));
-                    }
-                }
-                FriendsTab::Pending => {
-                    let incoming = self.chat.incoming.clone();
-                    let outgoing = self.chat.outgoing.clone();
-                    if incoming.is_empty() && outgoing.is_empty() {
-                        empty(ui, "Ingen ventende forespørsler.");
-                    }
-                    for n in incoming {
-                        self.friend_row(ui, &n, "Vil bli venn med deg", &[("✓", "Godta", format!("/venn {n}")), ("×", "Avslå", format!("/uvenn {n}"))]);
-                    }
-                    for n in outgoing {
-                        self.friend_row(ui, &n, "Forespørsel sendt", &[("×", "Angre", format!("/uvenn {n}"))]);
-                    }
-                }
-                tab => {
-                    let friends: Vec<_> = self
-                        .chat
-                        .friends
-                        .iter()
-                        .filter(|f| tab == FriendsTab::All || f.online)
-                        .cloned()
-                        .collect();
-                    ui.label(
-                        RichText::new(format!(
-                            "{} — {}",
-                            if tab == FriendsTab::All { "ALLE VENNER" } else { "PÅLOGGET" },
-                            friends.len()
-                        ))
-                        .small()
-                        .strong()
-                        .color(theme::MUTED),
-                    );
-                    ui.add_space(6.0);
-                    if friends.is_empty() {
-                        empty(ui, if tab == FriendsTab::All { "Ingen venner ennå. Trykk «Legg til venn»." } else { "Ingen venner er pålogget akkurat nå." });
-                    }
-                    for f in friends {
-                        let sub = if !f.status.is_empty() {
-                            f.status.clone()
-                        } else if f.online {
-                            "Pålogget".into()
-                        } else {
-                            "Frakoblet".into()
-                        };
-                        let n = f.name.clone();
-                        self.friend_row(ui, &f.name, &sub, &[("💬", "Send melding", format!("dm:{n}")), ("×", "Fjern venn", format!("/uvenn {n}"))]);
-                    }
+                    ui.label(RichText::new(format!("-!- {s}")).color(c.dim));
                 }
             }
-        });
+            FriendsTab::Pending => {
+                let incoming = self.chat.incoming.clone();
+                let outgoing = self.chat.outgoing.clone();
+                if incoming.is_empty() && outgoing.is_empty() {
+                    ui.label(RichText::new("ingen ventende forespørsler.").color(c.faint));
+                }
+                for n in incoming {
+                    let actions = [
+                        ("godta", format!("/venn {n}")),
+                        ("avslå", format!("/uvenn {n}")),
+                    ];
+                    self.friend_row(&mut ui, &n, "vil bli venn med deg", &actions);
+                }
+                for n in outgoing {
+                    self.friend_row(
+                        &mut ui,
+                        &n,
+                        "forespørsel sendt",
+                        &[("angre", format!("/uvenn {n}"))],
+                    );
+                }
+            }
+            tab => {
+                let friends: Vec<_> = self
+                    .chat
+                    .friends
+                    .iter()
+                    .filter(|f| tab == FriendsTab::All || f.online)
+                    .cloned()
+                    .collect();
+                if friends.is_empty() {
+                    let t = if tab == FriendsTab::All {
+                        "ingen venner ennå. trykk «+ legg til»."
+                    } else {
+                        "ingen venner er pålogget akkurat nå."
+                    };
+                    ui.label(RichText::new(t).color(c.faint));
+                }
+                for f in friends {
+                    let sub = if !f.status.is_empty() {
+                        f.status.clone()
+                    } else if f.online {
+                        "pålogget".into()
+                    } else {
+                        "frakoblet".into()
+                    };
+                    let n = f.name.clone();
+                    self.friend_row(
+                        &mut ui,
+                        &f.name,
+                        &sub,
+                        &[
+                            ("melding", format!("dm:{n}")),
+                            ("fjern", format!("/uvenn {n}")),
+                        ],
+                    );
+                }
+            }
+        }
     }
 
-    fn friend_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        name: &str,
-        sub: &str,
-        actions: &[(&str, &str, String)],
-    ) {
+    fn friend_row(&mut self, ui: &mut egui::Ui, name: &str, sub: &str, actions: &[(&str, String)]) {
+        let c = p();
         let info = self.chat.card(name, "");
         let online = self.chat.cards.get(&lower(name)).map(|c| c.online);
         let mut action = None;
         let resp = row(ui, false, |ui| {
-            card::avatar(ui, 18.0, &info, online, theme::MAIN);
+            card::avatar(ui, 34.0, &info, online);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(name).strong());
-                ui.label(RichText::new(sub).small().color(theme::MUTED));
+                ui.label(RichText::new(name).color(theme::named(&info.color)));
+                ui.label(RichText::new(sub).small().color(c.dim));
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (icon, tip, cmd) in actions.iter().rev() {
-                    let b = egui::Button::new(RichText::new(*icon).size(15.0))
-                        .fill(theme::RAIL)
-                        .corner_radius(18)
-                        .min_size(vec2(36.0, 36.0));
-                    if ui.add(b).on_hover_text(*tip).clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (label, cmd) in actions.iter().rev() {
+                    if tbtn(ui, label, false).clicked() {
                         action = Some(cmd.clone());
                     }
                 }
@@ -1130,7 +1218,27 @@ impl ChatApp {
 
     // ── Vinduer oppå ───────────────────────────────────────────────
 
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Main {
+            return;
+        }
+        let k = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+        if ctx.input_mut(|i| i.consume_shortcut(&k(Key::K))) {
+            self.palette = match self.palette {
+                Some(_) => None,
+                None => Some(Palette::default()),
+            };
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&k(Key::P))) {
+            self.open_editor();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&k(Key::F))) {
+            self.chat.view = View::Friends;
+        }
+    }
+
     fn modals(&mut self, ctx: &egui::Context) {
+        let c = p();
         if let Some(name) = self.show_card.clone() {
             let info = self.chat.card(&name, "");
             let info = if info.name.is_empty() {
@@ -1143,101 +1251,258 @@ impl ChatApp {
             };
             let mine = name.eq_ignore_ascii_case(self.chat.my_name());
             let resp = egui::Modal::new(Id::unique("card"))
-                .frame(egui::Frame::NONE)
-                .backdrop_color(Color32::from_black_alpha(150))
+                .frame(egui::Frame::NONE.inner_margin(10))
+                .backdrop_color(Color32::from_black_alpha(170))
                 .show(ctx, |ui| {
-                    if card::draw_card(ui, &info, 340.0) {
-                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    ui.set_width(380.0);
+                    if card::draw_card(ui, &info, 380.0) {
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
                     }
-                    ui.add_space(8.0);
-                    if mine {
-                        let b = egui::Button::new(
-                            RichText::new("Rediger profil")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(theme::ACCENT)
-                        .corner_radius(8)
-                        .min_size(vec2(340.0, 36.0));
-                        if ui.add(b).clicked() {
-                            self.show_card = None;
-                            self.open_editor();
-                        }
-                    } else {
-                        ui.horizontal(|ui| {
-                            let b = egui::Button::new(
-                                RichText::new("💬 Send melding")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(theme::ACCENT)
-                            .corner_radius(8)
-                            .min_size(vec2(340.0, 36.0));
-                            if ui.add(b).clicked() {
-                                self.open_dm(&info.name);
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if mine {
+                            if tbtn(ui, "rediger profil", true).clicked() {
+                                self.show_card = None;
+                                self.open_editor();
                             }
-                        });
-                        ui.add_space(4.0);
-                        self.friend_button(ui, &info.name, 340.0);
-                    }
+                        } else if tbtn(ui, "send melding", true).clicked() {
+                            self.open_dm(&info.name);
+                        }
+                        self.friend_button(ui, &info.name);
+                    });
                 });
             if resp.should_close() {
                 self.show_card = None;
                 self.focus_input = true;
             }
         }
-
         if self.editor.is_some() {
             self.editor_modal(ctx);
         }
+        if self.palette.is_some() {
+            self.palette_modal(ctx);
+        }
+        let _ = c;
+    }
 
-        if let Some(mut room) = self.join_room.take() {
-            let mut keep = true;
-            let resp = egui::Modal::new(Id::unique("join"))
-                .frame(
-                    egui::Frame::window(&ctx.global_style())
-                        .fill(theme::SIDE)
-                        .inner_margin(24),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(380.0);
-                    ui.label(RichText::new("Bli med i et rom").size(20.0).strong());
-                    ui.label(RichText::new("Finnes ikke rommet, lages det.").color(theme::MUTED));
-                    ui.add_space(10.0);
-                    field_label(ui, "ROMNAVN");
-                    let r = input(ui, &mut room, "f.eks. spill", false);
-                    r.request_focus();
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Avbryt").clicked() {
-                            keep = false;
-                        }
-                        let go = ui.add(
-                            egui::Button::new(
-                                RichText::new("Bli med").strong().color(Color32::WHITE),
-                            )
-                            .fill(theme::ACCENT),
-                        );
-                        if (go.clicked()
-                            || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                            && !room.trim().is_empty()
-                        {
-                            self.net
-                                .send(format!("/join {}", room.trim().trim_start_matches('#')));
-                            self.chat.view = View::Room;
-                            keep = false;
-                        }
-                    });
-                });
-            if keep && !resp.should_close() {
-                self.join_room = Some(room);
+    fn palette_items(&self, query: &str) -> Vec<Item> {
+        let q = query.trim().to_lowercase();
+        let mut items = Vec::new();
+        for r in &self.chat.rooms {
+            items.push(Item {
+                kind: '#',
+                label: r.name.clone(),
+                hint: format!("{} her", r.users),
+                action: Action::Room(r.name.clone()),
+            });
+        }
+        let mut people: Vec<String> = self.chat.dm_list().into_iter().map(|(n, _)| n).collect();
+        for f in &self.chat.friends {
+            if !people.iter().any(|p| p.eq_ignore_ascii_case(&f.name)) {
+                people.push(f.name.clone());
+            }
+        }
+        for u in &self.chat.users {
+            if !people.iter().any(|p| p.eq_ignore_ascii_case(&u.name))
+                && u.name != self.chat.my_name()
+                && u.name != rust_chat::bot::BOT_NAME
+            {
+                people.push(u.name.clone());
+            }
+        }
+        for n in people {
+            let online = self.chat.cards.get(&lower(&n)).is_some_and(|c| c.online);
+            items.push(Item {
+                kind: '@',
+                label: n.clone(),
+                hint: if online {
+                    "pålogget".into()
+                } else {
+                    "melding".into()
+                },
+                action: Action::Dm(n),
+            });
+        }
+        items.push(Item {
+            kind: '>',
+            label: "venner".into(),
+            hint: "^F".into(),
+            action: Action::Friends,
+        });
+        items.push(Item {
+            kind: '>',
+            label: "rediger profil".into(),
+            hint: "^P".into(),
+            action: Action::Profile,
+        });
+        for pal in theme::PALETTES {
+            items.push(Item {
+                kind: '>',
+                label: format!("fosfor {}", pal.name),
+                hint: "farger".into(),
+                action: Action::Phosphor(pal.name),
+            });
+        }
+        items.push(Item {
+            kind: '>',
+            label: if theme::crt() {
+                "crt av".into()
             } else {
+                "crt på".into()
+            },
+            hint: "skannlinjer".into(),
+            action: Action::Crt,
+        });
+        items.push(Item {
+            kind: '>',
+            label: "logg ut".into(),
+            hint: String::new(),
+            action: Action::Logout,
+        });
+
+        // `#navn` på et rom som ikke finnes: bli med i (lag) det.
+        let (prefix, rest) = match q.chars().next() {
+            Some(ch @ ('#' | '@' | '>')) => (Some(ch), q[1..].trim().to_string()),
+            _ => (None, q.clone()),
+        };
+        let mut out: Vec<Item> = items
+            .into_iter()
+            .filter(|i| {
+                prefix.is_none_or(|p| p == i.kind) && i.label.to_lowercase().contains(&rest)
+            })
+            .collect();
+        if prefix == Some('#') && !rest.is_empty() && !out.iter().any(|i| i.label == rest) {
+            out.insert(
+                0,
+                Item {
+                    kind: '#',
+                    label: rest.clone(),
+                    hint: "nytt rom".into(),
+                    action: Action::Room(rest),
+                },
+            );
+        }
+        out
+    }
+
+    fn run_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Room(r) => {
+                if r != self.chat.room {
+                    self.net.send(format!("/join {r}"));
+                }
+                self.chat.view = View::Room;
                 self.focus_input = true;
             }
+            Action::Dm(n) => self.open_dm(&n),
+            Action::Friends => self.chat.view = View::Friends,
+            Action::Profile => self.open_editor(),
+            Action::Phosphor(name) => self.set_phosphor(ctx, name),
+            Action::Crt => self.toggle_crt(),
+            Action::Logout => self.logout(),
+        }
+    }
+
+    fn palette_modal(&mut self, ctx: &egui::Context) {
+        let c = p();
+        let Some(mut pal) = self.palette.take() else {
+            return;
+        };
+        let items = self.palette_items(&pal.query);
+        pal.selected = pal.selected.min(items.len().saturating_sub(1));
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            pal.selected = (pal.selected + 1).min(items.len().saturating_sub(1));
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            pal.selected = pal.selected.saturating_sub(1);
+        }
+        let mut run = None;
+        let mut keep = true;
+        let area = egui::Area::new(Id::unique("palette-area"))
+            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 110.0));
+        let resp = egui::Modal::new(Id::unique("palette"))
+            .area(area)
+            .frame(egui::Frame::NONE.fill(c.panel).inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 18,
+                bottom: 12,
+            }))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                let r = ui
+                    .horizontal(|ui| {
+                        ui.label(RichText::new("›").font(mono(16.0)).color(c.accent));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut pal.query)
+                                .hint_text(RichText::new("#rom  @person  >handling").color(c.faint))
+                                .frame(egui::Frame::NONE)
+                                .font(mono(15.0))
+                                .desired_width(f32::INFINITY),
+                        )
+                    })
+                    .inner;
+                r.request_focus();
+                if r.changed() {
+                    pal.selected = 0;
+                }
+                ui.add_space(8.0);
+                for (i, item) in items.iter().take(12).enumerate() {
+                    let sel = i == pal.selected;
+                    let resp = row(ui, sel, |ui| {
+                        let kc = match item.kind {
+                            '#' => c.accent,
+                            '@' => c.ok,
+                            _ => c.hot,
+                        };
+                        ui.label(RichText::new(item.kind.to_string()).color(kc));
+                        ui.label(RichText::new(&item.label).color(if sel {
+                            c.accent
+                        } else {
+                            c.text
+                        }));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(&item.hint).small().color(c.faint));
+                        });
+                    });
+                    if resp.clicked() {
+                        run = Some(item.action.clone());
+                    }
+                }
+                if items.is_empty() {
+                    ui.label(RichText::new("  ingen treff").color(c.faint));
+                }
+                if ui.input(|i| i.key_pressed(Key::Enter))
+                    && let Some(item) = items.get(pal.selected)
+                {
+                    run = Some(item.action.clone());
+                }
+                let rect = ui.min_rect().expand2(vec2(16.0, 14.0));
+                theme::frame_title(
+                    ui.painter(),
+                    rect,
+                    "hopp til",
+                    "↑↓ velg · ↵ åpne · esc",
+                    true,
+                );
+            });
+        if resp.should_close() {
+            keep = false;
+        }
+        if let Some(a) = run {
+            keep = false;
+            self.run_action(ctx, a);
+        }
+        if keep {
+            self.palette = Some(pal);
+        } else {
+            self.focus_input = true;
         }
     }
 
     fn editor_modal(&mut self, ctx: &egui::Context) {
+        let c = p();
         let Some(me) = self.chat.me.clone() else {
             return;
         };
@@ -1248,25 +1513,41 @@ impl ChatApp {
             return;
         };
         let resp = egui::Modal::new(Id::unique("editor"))
-            .frame(egui::Frame::window(&ctx.global_style()).fill(theme::SIDE).inner_margin(24))
+            .frame(egui::Frame::NONE.fill(c.panel).inner_margin(Margin {
+                left: 22,
+                right: 22,
+                top: 24,
+                bottom: 18,
+            }))
+            .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
-                ui.label(RichText::new("Profil").size(22.0).strong());
                 if guest {
-                    ui.label(RichText::new("Profilen lagres på brukeren din. Lag en bruker for å designe et eget profilkort.").color(theme::MUTED));
-                    ui.add_space(8.0);
-                    if ui.button("Lukk").clicked() {
+                    ui.set_width(420.0);
+                    ui.label(RichText::new("[!] profilen lagres på brukeren din").color(c.hot));
+                    ui.label(
+                        RichText::new("lag en bruker for å designe et eget profilkort.")
+                            .color(c.dim),
+                    );
+                    ui.add_space(10.0);
+                    if tbtn(ui, "lukk", false).clicked() {
                         close = true;
                     }
+                    let rect = ui.min_rect().expand2(vec2(22.0, 20.0));
+                    theme::frame_title(ui.painter(), rect, "rediger profil", "", true);
                     return;
                 }
-                ui.add_space(8.0);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(360.0);
-                        field_label(ui, "STATUS");
-                        input(ui, &mut ed.card.status, "Hva driver du med?", false);
-                        field_label(ui, "OM MEG");
-                        egui::Frame::NONE.fill(theme::FIELD).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                        ui.set_width(400.0);
+                        prompt(
+                            ui,
+                            "status",
+                            &mut ed.card.status,
+                            "hva driver du med?",
+                            false,
+                        );
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new("om meg  ›").color(c.faint));
                             ui.add(
                                 egui::TextEdit::multiline(&mut ed.card.bio)
                                     .frame(egui::Frame::NONE)
@@ -1275,72 +1556,109 @@ impl ChatApp {
                                     .char_limit(rust_chat::protocol::MAX_BIO),
                             );
                         });
-                        field_label(ui, "AVATAR");
+                        ui.add_space(6.0);
+                        section(ui, "avatar");
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            let sel = ed.card.avatar.is_empty();
-                            if pick(ui, sel, RichText::new("Aa").size(15.0)).on_hover_text("Forbokstaven").clicked() {
+                            if pick(ui, ed.card.avatar.is_empty(), "Aa")
+                                .on_hover_text("initialer")
+                                .clicked()
+                            {
                                 ed.card.avatar.clear();
                             }
                             for e in AVATARS {
-                                if pick(ui, ed.card.avatar == e, RichText::new(e).size(18.0)).clicked() {
+                                if pick(ui, ed.card.avatar == e, e).clicked() {
                                     ed.card.avatar = e.to_string();
                                 }
                             }
                         });
-                        field_label(ui, "BANNER");
+                        section(ui, "banner");
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            let accent = theme::hex(&ed.card.accent).unwrap_or_else(|| theme::named(&ed.color));
+                            let accent = theme::hex(&ed.card.accent)
+                                .unwrap_or_else(|| theme::named(&ed.color));
                             for b in BANNERS {
-                                let (rect, r) = ui.allocate_exact_size(vec2(62.0, 34.0), Sense::click());
-                                card::gradient_rect(ui.painter(), rect, 6.0, 6.0, card::banner_colors(b, accent));
-                                let selected = ed.card.banner == b || (ed.card.banner.is_empty() && b == "ren");
-                                if selected {
-                                    ui.painter().rect_stroke(rect, 6, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
-                                }
-                                if r.on_hover_text(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                let (rect, r) =
+                                    ui.allocate_exact_size(vec2(72.0, 30.0), Sense::click());
+                                card::draw_banner(ui.painter(), rect, b, accent);
+                                let selected = ed.card.banner == b
+                                    || (ed.card.banner.is_empty() && b == "ren");
+                                let stroke = if selected {
+                                    Stroke::new(1.5, c.accent)
+                                } else {
+                                    Stroke::new(1.0, c.line)
+                                };
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    2,
+                                    stroke,
+                                    egui::StrokeKind::Outside,
+                                );
+                                if r.on_hover_text(b)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     ed.card.banner = b.to_string();
                                 }
                             }
                         });
-                        field_label(ui, "EFFEKT");
+                        section(ui, "effekt");
                         ui.horizontal_wrapped(|ui| {
                             for e in EFFECTS {
-                                let sel = ed.card.effect == e || (ed.card.effect.is_empty() && e == "ingen");
-                                if pick(ui, sel, RichText::new(e)).clicked() {
-                                    ed.card.effect = if e == "ingen" { String::new() } else { e.to_string() };
+                                let sel = ed.card.effect == e
+                                    || (ed.card.effect.is_empty() && e == "ingen");
+                                if tbtn(ui, e, sel).clicked() {
+                                    ed.card.effect = if e == "ingen" {
+                                        String::new()
+                                    } else {
+                                        e.to_string()
+                                    };
                                 }
                             }
                         });
-                        field_label(ui, "NAVNEFARGE OG AKSENT");
+                        section(ui, "farge og aksent");
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
                             for (name, [r, g, b]) in rust_chat::COLORS {
-                                let c = Color32::from_rgb(r, g, b);
-                                let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                                ui.painter().circle_filled(rect.center(), 11.0, c);
+                                let col = Color32::from_rgb(r, g, b);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                                ui.painter().rect_filled(rect.shrink(3.0), 1, col);
                                 if ed.color == name {
-                                    ui.painter().circle_stroke(rect.center(), 12.5, Stroke::new(2.0, Color32::WHITE));
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        2,
+                                        Stroke::new(1.5, c.text),
+                                        egui::StrokeKind::Inside,
+                                    );
                                 }
                                 if resp.on_hover_text(name).clicked() {
                                     ed.color = name.to_string();
                                 }
                             }
-                            ui.add_space(8.0);
-                            let mut accent = theme::hex(&ed.card.accent).unwrap_or_else(|| theme::named(&ed.color));
-                            ui.label(RichText::new("Aksent").color(theme::MUTED));
-                            if egui::color_picker::color_edit_button_srgba(ui, &mut accent, egui::color_picker::Alpha::Opaque).changed() {
+                            ui.add_space(10.0);
+                            let mut accent = theme::hex(&ed.card.accent)
+                                .unwrap_or_else(|| theme::named(&ed.color));
+                            ui.label(RichText::new("aksent").color(c.faint));
+                            if egui::color_picker::color_edit_button_srgba(
+                                ui,
+                                &mut accent,
+                                egui::color_picker::Alpha::Opaque,
+                            )
+                            .changed()
+                            {
                                 ed.card.accent = theme::to_hex(accent);
                             }
-                            if !ed.card.accent.is_empty() && ui.small_button("Nullstill").clicked() {
+                            if !ed.card.accent.is_empty() && tbtn(ui, "nullstill", false).clicked()
+                            {
                                 ed.card.accent.clear();
                             }
                         });
                     });
-                    ui.add_space(18.0);
+                    ui.add_space(22.0);
                     ui.vertical(|ui| {
-                        field_label(ui, "FORHÅNDSVISNING");
+                        ui.label(RichText::new("forhåndsvisning").small().color(c.faint));
+                        ui.add_space(10.0);
                         let preview = CardInfo {
                             name: me.name.clone(),
                             color: ed.color.clone(),
@@ -1348,37 +1666,34 @@ impl ChatApp {
                             registered: true,
                             online: true,
                         };
-                        if card::draw_card(ui, &preview, 320.0) {
-                            ui.ctx().request_repaint_after(Duration::from_millis(33));
+                        if card::draw_card(ui, &preview, 340.0) {
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
                         }
                     });
                 });
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    let s = ui.add(
-                        egui::Button::new(RichText::new("Lagre").strong().color(Color32::WHITE))
-                            .fill(theme::ACCENT)
-                            .min_size(vec2(120.0, 36.0)),
-                    );
-                    if s.clicked() {
+                    if big_button(ui, "lagre ↵", true) {
                         save = true;
                     }
-                    if ui.add(egui::Button::new("Avbryt").min_size(vec2(90.0, 36.0))).clicked() {
+                    ui.add_space(8.0);
+                    if tbtn(ui, "avbryt", false).clicked() {
                         close = true;
                     }
                 });
+                let rect = ui.min_rect().expand2(vec2(22.0, 22.0));
+                theme::frame_title(ui.painter(), rect, "rediger profil", "esc lukker", true);
             });
         if save && let Some(ed) = &self.editor {
-            let (c, o) = (&ed.card, &ed.original);
-            let changes = [
-                ("status", &c.status, &o.status),
-                ("bio", &c.bio, &o.bio),
-                ("avatar", &c.avatar, &o.avatar),
-                ("banner", &c.banner, &o.banner),
-                ("aksent", &c.accent, &o.accent),
-                ("effekt", &c.effect, &o.effect),
-            ];
-            for (cmd, new, old) in changes {
+            let (cd, o) = (&ed.card, &ed.original);
+            for (cmd, new, old) in [
+                ("status", &cd.status, &o.status),
+                ("bio", &cd.bio, &o.bio),
+                ("avatar", &cd.avatar, &o.avatar),
+                ("banner", &cd.banner, &o.banner),
+                ("aksent", &cd.accent, &o.accent),
+                ("effekt", &cd.effect, &o.effect),
+            ] {
                 if new != old {
                     self.net.send(format!("/{cmd} {}", new.trim()));
                 }
@@ -1409,6 +1724,9 @@ fn view_key(v: &View) -> String {
 }
 
 impl ChatApp {
+    /// Utviklerhjelp for skjermbilder uten å klikke. `RUST_CHAT_SHOT_VIEW` kan være
+    /// `friends`, `card:navn`, `dm:navn`, `editor`, `palette`, `fosfor:navn`,
+    /// `login:navn:passord` eller `login:navn:feil:riktig`.
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, view, next)) = self.shot.clone() else {
             return;
@@ -1418,37 +1736,15 @@ impl ChatApp {
         if t < next {
             return;
         }
-        // Neste steg om to sekunder, så serveren rekker å svare.
         let mut then = |view: &str| self.shot = Some((path.clone(), view.to_string(), t + 2.0));
-        if view == "friends" {
-            self.chat.view = View::Friends;
-            then("shot");
-        } else if let Some(n) = view.strip_prefix("card:") {
-            self.show_card = Some(n.to_string());
-            then("shot");
-        } else if let Some(n) = view.strip_prefix("dm:") {
-            let n = n.to_string();
-            then("shot");
-            self.open_dm(&n);
-        } else if view == "editor" {
-            then("shot");
-            self.open_editor();
-        } else if let Some(rest) = view.strip_prefix("login:") {
-            // `login:navn:passord`, eller `login:navn:feil:riktig` for å prøve feil
-            // passord først og så riktig på samme tilkobling.
-            let parts: Vec<String> = rest.split(':').map(str::to_string).collect();
-            match parts.get(2) {
-                Some(right) => then(&format!("retry:{right}")),
-                None => then("shot"),
-            }
-            self.name = parts[0].clone();
-            self.password = parts.get(1).cloned().unwrap_or_default();
-            self.submit_login();
-        } else if let Some(pw) = view.strip_prefix("retry:") {
-            then("shot");
-            self.password = pw.to_string();
-            self.submit_login();
-        } else if view == "shot" {
+        if let Some((first, rest)) = view.split_once(',') {
+            // Flere steg: `fosfor:grønn,card:kari`.
+            then(rest);
+            let first = first.to_string();
+            self.shot_step(ctx, &first);
+            return;
+        }
+        if view == "shot" {
             self.shot = Some((path.clone(), "venter".into(), f64::INFINITY));
             ctx.request_screenshot(move |img| {
                 let [w, h] = img.resolution();
@@ -1457,8 +1753,43 @@ impl ChatApp {
                     image::save_buffer(&path, &bytes, w as u32, h as u32, image::ColorType::Rgba8);
                 std::process::exit(0);
             });
-        } else {
+            return;
+        }
+        if let Some(rest) = view.strip_prefix("login:") {
+            let parts: Vec<String> = rest.split(':').map(str::to_string).collect();
+            match parts.get(2) {
+                Some(right) => then(&format!("retry:{right}")),
+                None => then("shot"),
+            }
+            self.name = parts[0].clone();
+            self.password = parts.get(1).cloned().unwrap_or_default();
+            self.submit_login();
+            return;
+        }
+        if let Some(pw) = view.strip_prefix("retry:") {
             then("shot");
+            self.password = pw.to_string();
+            self.submit_login();
+            return;
+        }
+        then("shot");
+        self.shot_step(ctx, &view);
+    }
+
+    fn shot_step(&mut self, ctx: &egui::Context, view: &str) {
+        if view == "friends" {
+            self.chat.view = View::Friends;
+        } else if let Some(n) = view.strip_prefix("card:") {
+            self.show_card = Some(n.to_string());
+        } else if let Some(n) = view.strip_prefix("dm:") {
+            let n = n.to_string();
+            self.open_dm(&n);
+        } else if view == "editor" {
+            self.open_editor();
+        } else if view == "palette" {
+            self.palette = Some(Palette::default());
+        } else if let Some(n) = view.strip_prefix("fosfor:") {
+            self.set_phosphor(ctx, n);
         }
     }
 }
@@ -1468,69 +1799,124 @@ impl eframe::App for ChatApp {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.screenshot(&ctx);
-        if cfg!(target_os = "macos") {
-            title_bar(ui);
-        }
+        self.shortcuts(&ctx);
+        self.status_bar(ui);
         match self.screen {
             Screen::Login => {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(theme::RAIL))
+                    .frame(egui::Frame::NONE.fill(p().bg))
                     .show(ui, |ui| self.login_ui(ui));
             }
-            Screen::Main => self.main_ui(ui),
+            Screen::Main => {
+                self.main_ui(ui);
+                self.modals(&ctx);
+            }
         }
+        theme::crt_overlay(&ctx);
+    }
+}
+
+impl ChatApp {
+    /// Statuslinja øverst. På Mac er tittellinja skjult, så den kan dras i og
+    /// gir plass til trafikklysene til venstre.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        egui::Panel::top("status")
+            .exact_size(30.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(c.panel))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let drag = ui.interact(rect, Id::unique("titlebar-drag"), Sense::click_and_drag());
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag.double_clicked() {
+                    let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                }
+                let left = if cfg!(target_os = "macos") {
+                    84.0
+                } else {
+                    12.0
+                };
+                let font = mono(12.0);
+                let painter = ui.painter();
+                let y = rect.center().y;
+                painter.text(
+                    pos2(rect.left() + left, y),
+                    egui::Align2::LEFT_CENTER,
+                    "▙ RUST CHAT",
+                    font.clone(),
+                    c.hot,
+                );
+                let place = match (&self.screen, &self.chat.view) {
+                    (Screen::Login, _) => "innlogging".to_string(),
+                    (_, View::Room) => format!("#{}", self.chat.room),
+                    (_, View::Dm(p)) => format!("@{}", self.display_name(p)),
+                    (_, View::Friends) => "venner".to_string(),
+                };
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    place,
+                    font.clone(),
+                    c.dim,
+                );
+                let now = chrono::Local::now();
+                let (dot, conn) = if self.connected {
+                    (c.ok, self.label.clone())
+                } else if self.connecting {
+                    (c.accent, "kobler til".into())
+                } else {
+                    (c.err, "frakoblet".into())
+                };
+                let right = format!("{conn}  │  {}", now.format("%H:%M"));
+                let r = painter.text(
+                    pos2(rect.right() - 12.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    right,
+                    font.clone(),
+                    c.dim,
+                );
+                painter.text(
+                    pos2(r.left() - 8.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    "●",
+                    font,
+                    dot,
+                );
+                painter.line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(1.0, c.line),
+                );
+                // Klokka oppdateres når minuttet skifter.
+                let secs = 60 - now.timestamp() % 60;
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs(secs as u64));
+            });
     }
 }
 
 // ── Små byggeklosser ───────────────────────────────────────────────
 
-/// På Mac er tittellinja skjult; denne stripa kan dras i og gir plass til
-/// trafikklysene øverst til venstre.
-fn title_bar(ui: &mut egui::Ui) {
-    egui::Panel::top("titlebar")
-        .exact_size(30.0)
-        .show_separator_line(false)
-        .frame(egui::Frame::NONE.fill(theme::RAIL))
-        .show(ui, |ui| {
-            let rect = ui.max_rect();
-            let resp = ui.interact(rect, Id::unique("titlebar-drag"), Sense::click_and_drag());
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "RUST CHAT",
-                egui::FontId::proportional(12.0),
-                theme::FAINT,
-            );
-            if resp.drag_started() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if resp.double_clicked() {
-                let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
-            }
-        });
-}
-
-/// «ANSI Shadow»-logoen fra terminalen, i oransje med mørkere skygge.
-fn logo(ui: &mut egui::Ui) {
+/// «ANSI Shadow»-logoen fra terminalen, i fosforfarge med varm skygge.
+fn logo(ui: &mut egui::Ui, size: f32) {
+    let c = p();
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for line in rust_chat::LOGO {
             let mut job = egui::text::LayoutJob::default();
             for ch in line.chars() {
-                let color = if ch == '█' {
-                    theme::ACCENT
-                } else {
-                    theme::ACCENT_DARK
-                };
+                let color = if ch == '█' { c.accent } else { c.hot };
                 job.append(
                     &ch.to_string(),
                     0.0,
                     egui::TextFormat {
-                        font_id: egui::FontId::monospace(9.2),
+                        font_id: mono(size),
                         color,
-                        line_height: Some(10.0),
+                        line_height: Some(size * 1.08),
                         ..Default::default()
                     },
                 );
@@ -1540,245 +1926,215 @@ fn logo(ui: &mut egui::Ui) {
     });
 }
 
-fn header(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-    ui.painter().line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, theme::RAIL),
-    );
-    let inner = rect.shrink2(vec2(16.0, 0.0));
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        add,
-    );
-}
-
-fn section(ui: &mut egui::Ui, title: &str, plus: Option<&mut Option<String>>) {
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.label(RichText::new(title).small().strong().color(theme::FAINT));
-        if let Some(plus) = plus {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(12.0);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+").size(16.0).color(theme::MUTED))
-                            .frame(false),
-                    )
-                    .on_hover_text("Bli med i et rom")
-                    .clicked()
-                {
-                    *plus = Some(String::new());
-                }
-            });
+/// Et svakt prikkmønster bak innloggingen, som et rutenett på en skjerm.
+fn dot_grid(painter: &egui::Painter, rect: Rect) {
+    let c = p();
+    let step = 22.0;
+    let mut y = rect.top() + step / 2.0;
+    while y < rect.bottom() {
+        let mut x = rect.left() + step / 2.0;
+        while x < rect.right() {
+            painter.rect_filled(
+                Rect::from_center_size(pos2(x, y), vec2(1.0, 1.0)),
+                0,
+                c.line,
+            );
+            x += step;
         }
-    });
+        y += step;
+    }
 }
 
-/// En klikkbar rad i en liste, med hover og valgt-farge.
+/// En boks med tittel i rammen; høyden følger innholdet.
+fn boxed<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    right: &str,
+    focused: bool,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let outer = ui.available_rect_before_wrap();
+    let top = outer.top() + 8.0;
+    let inner = Rect::from_min_max(
+        pos2(outer.left() + 6.0, top + 12.0),
+        pos2(outer.right() - 14.0, outer.bottom()),
+    );
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.spacing_mut().item_spacing.y = 1.0;
+    let r = add(&mut child);
+    let frame = Rect::from_min_max(
+        pos2(outer.left(), top),
+        pos2(outer.right(), child.min_rect().bottom() + 8.0),
+    );
+    theme::frame_title(ui.painter(), frame, title, right, focused);
+    ui.allocate_rect(Rect::from_min_max(outer.min, frame.max), Sense::hover());
+    r
+}
+
+/// En klikkbar rad med markering ved hover og valg.
 fn row(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let c = p();
     let bg = ui.painter().add(egui::Shape::Noop);
     let inner = egui::Frame::NONE
-        .inner_margin(Margin::symmetric(10, 6))
-        .outer_margin(Margin::symmetric(8, 1))
+        .inner_margin(Margin::symmetric(4, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(add);
         });
-    let rect = inner.response.rect.shrink2(vec2(8.0, 1.0));
+    let rect = inner.response.rect;
     let resp = ui.interact(rect, inner.response.id.with("row"), Sense::click());
     let fill = if selected {
-        theme::SELECTED
+        c.select
     } else if resp.hovered() {
-        theme::HOVER
+        theme::alpha(c.select, 150)
     } else {
         Color32::TRANSPARENT
     };
     ui.painter()
-        .set(bg, egui::Shape::rect_filled(rect, 6, fill));
+        .set(bg, egui::Shape::rect_filled(rect, 2, fill));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Rundt ikon i venstre stripe; blir en avrundet firkant når den er valgt eller hovres.
-fn rail_button(
-    ui: &mut egui::Ui,
-    selected: bool,
-    text: &str,
-    tip: &str,
-    badge: usize,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 56.0), Sense::click());
-    let center = rect.center();
+/// En tekstknapp i hakeparentes: `[ logg inn ]`. `active` gir invertert farge.
+fn tbtn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let c = p();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(format!("[ {label} ]"), mono(12.5), c.text);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(0.0, 6.0), Sense::click());
     let hovered = resp.hovered();
-    let t = ui.ctx().animate_bool(resp.id, selected || hovered);
-    let radius = 24.0 - t * 8.0;
-    let fill = if selected || hovered {
-        if text == "+" {
-            theme::ONLINE
-        } else {
-            theme::ACCENT
-        }
+    let (fg, bg) = if active {
+        (c.bg, c.accent)
+    } else if hovered {
+        (c.accent, c.select)
     } else {
-        theme::FIELD
+        (c.dim, Color32::TRANSPARENT)
     };
-    let sq = egui::Rect::from_center_size(center, vec2(48.0, 48.0));
-    ui.painter()
-        .rect_filled(sq, CornerRadius::same(radius as u8), fill);
-    let color = if selected || hovered {
-        Color32::WHITE
-    } else if text == "+" {
-        theme::ONLINE
-    } else {
-        theme::TEXT
-    };
+    ui.painter().rect_filled(rect, 1, bg);
     ui.painter().text(
-        center,
+        rect.center(),
         egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(if text.len() > 2 { 18.0 } else { 20.0 }),
-        color,
+        format!("[ {label} ]"),
+        mono(12.5),
+        fg,
     );
-    // Pillen til venstre viser hvor du er.
-    if selected || hovered {
-        let h = if selected { 36.0 } else { 18.0 };
-        let pill =
-            egui::Rect::from_min_size(egui::pos2(rect.left(), center.y - h / 2.0), vec2(4.0, h));
-        ui.painter().rect_filled(
-            pill,
-            CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: 4,
-                se: 4,
-            },
-            Color32::WHITE,
-        );
-    }
-    if badge > 0 {
-        let p = sq.right_bottom() - vec2(4.0, 4.0);
-        ui.painter().circle_filled(p, 10.0, theme::RAIL);
-        ui.painter().circle_filled(p, 8.0, theme::DANGER);
-        ui.painter().text(
-            p,
-            egui::Align2::CENTER_CENTER,
-            badge.min(99).to_string(),
-            egui::FontId::proportional(10.5),
-            Color32::WHITE,
-        );
-    }
-    resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Bred knapp med sentrert tekst.
-fn wide_button(ui: &mut egui::Ui, text: &str, fill: Color32, width: f32) -> egui::Response {
+/// Den store hovedknappen: fylt fosforfarge med glød.
+fn big_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let c = p();
+    let text = format!("  {label}  ");
+    let galley = ui.painter().layout_no_wrap(text.clone(), mono(14.0), c.bg);
+    let (rect, resp) = ui.allocate_exact_size(
+        galley.size() + vec2(8.0, 14.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let fill = if !enabled {
+        c.faint
+    } else if resp.hovered() {
+        theme::mix(c.accent, Color32::WHITE, 0.15)
+    } else {
+        c.accent
+    };
+    if enabled {
+        theme::glow(ui.painter(), rect, c.accent);
+    }
+    ui.painter().rect_filled(rect, 2, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        mono(14.0),
+        c.bg,
+    );
+    enabled
+        && resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+}
+
+/// Et felt som en ledetekst: `bruker   › even`.
+fn prompt(
+    ui: &mut egui::Ui,
+    label: &str,
+    text: &mut String,
+    hint: &str,
+    password: bool,
+) -> egui::Response {
+    let c = p();
     ui.horizontal(|ui| {
-        ui.add(
-            egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
-                .fill(fill)
-                .corner_radius(8)
-                .min_size(vec2(width, 36.0)),
-        )
+        ui.label(RichText::new(format!("{label:<8} ›")).color(c.faint));
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(RichText::new(hint).color(c.faint))
+                .password(password)
+                .frame(egui::Frame::NONE)
+                .font(mono(14.0))
+                .desired_width(f32::INFINITY),
+        );
+        // Strek under feltet, lys når det har fokus.
+        let y = r.rect.bottom() + 2.0;
+        let color = if r.has_focus() { c.accent } else { c.line };
+        ui.painter().line_segment(
+            [pos2(r.rect.left(), y), pos2(r.rect.right(), y)],
+            Stroke::new(1.0, color),
+        );
+        r
     })
     .inner
 }
 
-fn count_badge(ui: &mut egui::Ui, n: usize) {
-    egui::Frame::NONE
-        .fill(theme::DANGER)
-        .corner_radius(9)
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(n.min(99).to_string())
-                    .size(11.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-        });
+fn section(ui: &mut egui::Ui, title: &str) {
+    let c = p();
+    ui.add_space(8.0);
+    ui.label(RichText::new(format!("── {title} ")).small().color(c.faint));
 }
 
-fn tab(ui: &mut egui::Ui, value: &mut Auth, this: Auth, label: &str) {
-    let sel = *value == this;
-    let b = egui::Button::new(RichText::new(label).strong().color(if sel {
-        theme::TEXT
+fn pick(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let c = p();
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+    let stroke = if selected {
+        Stroke::new(1.5, c.accent)
     } else {
-        theme::MUTED
-    }))
-    .fill(if sel {
-        theme::SELECTED
-    } else {
-        Color32::TRANSPARENT
-    })
-    .corner_radius(6);
-    if ui.add(b).clicked() {
-        *value = this;
-    }
-}
-
-fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(text).small().strong().color(theme::MUTED));
-}
-
-fn input(ui: &mut egui::Ui, text: &mut String, hint: &str, password: bool) -> egui::Response {
-    egui::Frame::NONE
-        .fill(theme::RAIL)
-        .corner_radius(8)
-        .inner_margin(Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(text)
-                    .hint_text(RichText::new(hint).color(theme::FAINT))
-                    .password(password)
-                    .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY),
-            )
-        })
-        .inner
-}
-
-fn pick(ui: &mut egui::Ui, selected: bool, text: RichText) -> egui::Response {
-    ui.add(
-        egui::Button::new(text)
-            .fill(if selected {
-                theme::ACCENT_DARK
-            } else {
-                theme::FIELD
-            })
-            .stroke(if selected {
-                Stroke::new(1.5, theme::ACCENT)
-            } else {
-                Stroke::NONE
-            })
-            .corner_radius(8)
-            .min_size(vec2(36.0, 34.0)),
-    )
-}
-
-fn empty(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(30.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(text).color(theme::FAINT));
-    });
+        Stroke::new(1.0, c.line)
+    };
+    ui.painter()
+        .rect_filled(rect, 2, if selected { c.select } else { c.bg });
+    ui.painter()
+        .rect_stroke(rect, 2, stroke, egui::StrokeKind::Inside);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        mono(15.0),
+        c.text,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn empty_state(ui: &mut egui::Ui, view: &View) {
-    ui.add_space(40.0);
-    ui.vertical_centered(|ui| {
-        let (title, sub) = match view {
-            View::Dm(p) => (
-                format!("Dette er starten på samtalen med {p}"),
-                "Bare dere to ser den.",
-            ),
-            _ => (
-                "Velkommen!".to_string(),
-                "Si hei, eller skriv /hjelp for å se hva du kan gjøre.",
-            ),
-        };
-        ui.label(RichText::new(title).size(22.0).strong());
-        ui.label(RichText::new(sub).color(theme::MUTED));
-    });
+    let c = p();
+    ui.add_space(30.0);
+    let lines: &[&str] = match view {
+        View::Dm(_) => &[
+            "-!- dette er starten på samtalen.",
+            "-!- bare dere to ser den.",
+        ],
+        _ => &[
+            "-!- ingen meldinger her ennå.",
+            "-!- si hei, eller skriv /hjelp. ^K hopper hvor som helst.",
+        ],
+    };
+    for l in lines {
+        ui.label(RichText::new(format!("   {l}")).color(c.dim));
+    }
 }

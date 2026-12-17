@@ -29,6 +29,8 @@ pub struct Msg {
     pub image: Option<(usize, usize, Vec<u8>)>,
     /// Nevner meg.
     pub mention: bool,
+    /// Når meldingen kom (sekunder), for skrivemaskineffekten. 0 for historikk.
+    pub arrived: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,6 +143,7 @@ impl Chat {
                 ts,
                 kind: Kind::Chat,
                 image: None,
+                arrived: 0.0,
             },
             Event::Action { from, text, ts } => Msg {
                 from: Some(from),
@@ -149,6 +152,7 @@ impl Chat {
                 kind: Kind::Action,
                 image: None,
                 mention: false,
+                arrived: 0.0,
             },
             Event::System { text, ts } => Msg {
                 from: None,
@@ -157,6 +161,7 @@ impl Chat {
                 kind: Kind::System,
                 image: None,
                 mention: false,
+                arrived: 0.0,
             },
             Event::Private { from, to, text, ts } => {
                 let encrypted = e2e::is_sealed(&text);
@@ -178,6 +183,7 @@ impl Chat {
                     kind: Kind::Private { to, encrypted },
                     image: None,
                     mention: false,
+                    arrived: 0.0,
                 }
             }
             Event::Image {
@@ -195,6 +201,7 @@ impl Chat {
                     kind: Kind::Chat,
                     image: Some((w as usize, h as usize, pixels)),
                     mention: false,
+                    arrived: 0.0,
                 }
             }
             _ => return None,
@@ -240,7 +247,8 @@ impl Chat {
             } => {
                 let peer = self.peer(&from.name, to);
                 let incoming = lower(&from.name) != lower(self.my_name());
-                if let Some(msg) = self.to_msg(event) {
+                if let Some(mut msg) = self.to_msg(event) {
+                    msg.arrived = now;
                     let viewing = self.view == View::Dm(lower(&peer));
                     effect.notify = incoming && !viewing;
                     self.dms.entry(lower(&peer)).or_default().push(msg);
@@ -304,7 +312,8 @@ impl Chat {
             }
             Event::System { ref text, .. } => {
                 self.last_system = Some(text.clone());
-                if let Some(msg) = self.to_msg(event) {
+                if let Some(mut msg) = self.to_msg(event) {
+                    msg.arrived = now;
                     match &self.view {
                         View::Dm(peer) => {
                             let peer = peer.clone();
@@ -318,7 +327,8 @@ impl Chat {
                 if let Event::Chat { from, .. } = &other {
                     self.typing.remove(&from.name);
                 }
-                if let Some(msg) = self.to_msg(other) {
+                if let Some(mut msg) = self.to_msg(other) {
+                    msg.arrived = now;
                     effect.notify = msg.mention;
                     self.push_room(msg);
                 }

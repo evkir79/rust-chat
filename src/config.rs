@@ -98,3 +98,16 @@ pub fn set_last_server(server: &str) {
         let _ = write_private(&path, server);
     }
 }
+
+/// En enkel innstilling for appen (f.eks. fosforfarge), lagret som én fil.
+pub fn setting(name: &str) -> Option<String> {
+    let s = std::fs::read_to_string(dir()?.join(format!("{name}.txt"))).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+pub fn set_setting(name: &str, value: &str) {
+    if let Some(d) = dir() {
+        let _ = write_private(&d.join(format!("{name}.txt")), value);
+    }
+}
