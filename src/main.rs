@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
-use rust_chat::{Hub, LOGO, quic, tcp, web};
+use rust_chat::{Hub, LOGO, quic, tcp};
 use tokio::net::TcpListener;
 
 /// Skriver logoen med fylte blokker i oransje og skyggen i mørkere oransje.
@@ -84,21 +84,6 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => println!("Claude-boten er av. Start med ANTHROPIC_API_KEY satt for å slå den på."),
     }
-    // Nettklient: samme program serverer siden og en WebSocket på egen port.
-    let web_addr = std::env::var("CHAT_WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:8090".into());
-    let web_listener = TcpListener::bind(&web_addr).await?;
-    let web_bound = web_listener.local_addr()?;
-    let web_host = if web_bound.ip().is_unspecified() {
-        format!("127.0.0.1:{}", web_bound.port())
-    } else {
-        web_bound.to_string()
-    };
-    println!("🌐 Nettklient: åpne http://{web_host} i nettleseren.");
-
-    tokio::try_join!(
-        tcp::run(listener, hub.clone()),
-        quic::run(endpoint, hub.clone()),
-        web::run(web_listener, hub),
-    )?;
+    tokio::try_join!(tcp::run(listener, hub.clone()), quic::run(endpoint, hub))?;
     Ok(())
 }

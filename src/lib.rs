@@ -14,7 +14,6 @@ pub mod protocol;
 pub mod quic;
 mod session;
 pub mod tcp;
-pub mod web;
 
 pub use hub::{Client, Hub};
 
