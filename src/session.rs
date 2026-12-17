@@ -1,23 +1,67 @@
 //! Én chat-økt, uavhengig av transport. Både TCP og QUIC sender sine
-//! lese- og skrivehalvdeler hit. Én linje er én melding eller kommando.
+//! lese- og skrivehalvdeler hit. Én linje inn er én melding eller kommando.
 //!
-//! Hver økt starter i *ren tekst*-modus, som passer for `nc`
-//! (navn farges med ANSI-koder). Terminalklienten sender `/tui` og får
-//! da tabulatordelte linjer som er lette å tolke:
-//!
-//! - `ME\t<navn>\t<farge>`: din egen profil
-//! - `MSG\t<navn>\t<farge>\t<tekst>`: en chatmelding
-//! - `SYS\t<tekst>`: systemmelding
-//! - `USERS\t<navn>:<farge>\t…`: alle påloggede
+//! Økten har tre moduser:
+//! - **Ren tekst** (standard): for `nc`, med ANSI-farger, spillbrett og bilder.
+//! - **JSON** (`/json`): den nye terminalklienten, én [`Event`] per linje.
+//! - **Tabulator** (`/tui`): protokollen til eldre klienter (v0.1–v0.2):
+//!   `ME`, `MSG`, `SYS` og `USERS`.
+
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::{Event, Hub, Profile, color_rgb};
+use crate::protocol::{Event, Profile, Ttt, now};
+use crate::{Hub, color_rgb};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Plain,
-    Tui,
+    Json,
+    Legacy,
+}
+
+/// Største linje vi godtar fra en klient (et bilde på 48×48 er ~14 kB).
+const MAX_LINE: usize = 32 * 1024;
+
+/// Høyst så mange hendelser skrives i én operasjon.
+const MAX_BATCH: usize = 256;
+
+/// Hvor mange linjer en klient kan sende per vindu før den bremses.
+const RATE_LIMIT: usize = 15;
+const RATE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Teller linjer i et fast vindu.
+struct Limiter {
+    window_start: Instant,
+    count: usize,
+    warned: bool,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+            warned: false,
+        }
+    }
+
+    /// `true` hvis linjen kan slippes gjennom.
+    fn allow(&mut self) -> bool {
+        if self.window_start.elapsed() > RATE_WINDOW {
+            self.window_start = Instant::now();
+            self.count = 0;
+            self.warned = false;
+        }
+        self.count += 1;
+        self.count <= RATE_LIMIT
+    }
+}
+
+/// Kommandoer som klienten sender ofte av seg selv, og som ikke telles som spam.
+fn is_free(line: &str) -> bool {
+    line.starts_with("/pixel ") || line == "/typing" || line.starts_with("/key ")
 }
 
 /// Kjører en økt til klienten kobler fra.
@@ -31,68 +75,277 @@ where
 {
     let mut client = hub.join();
     let mut mode = Mode::Plain;
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let mut limiter = Limiter::new();
 
     let welcome = format!(
-        "Velkommen! Du er {}. Skriv /hjelp for kommandoer.",
-        paint(&client.profile())
+        "Velkommen! Du er {} i #{}. Skriv /hjelp for kommandoer.",
+        paint(&client.profile()),
+        client.room()
     );
-    writer.write_all(format!("{welcome}\n").as_bytes()).await?;
+    write(&mut writer, [welcome]).await?;
 
     loop {
-        // Linjene som skal skrives til klienten i denne runden.
-        let mut out: Vec<String> = Vec::new();
-        tokio::select! {
-            line = lines.next_line() => {
-                let Some(text) = line? else { return Ok(()) }; // klienten lukket
-                if text.trim() == "/tui" {
-                    mode = Mode::Tui;
-                    out.push(me_line(&client.profile()));
-                    out.extend(format(mode, &Event::Roster(client.roster())));
-                } else {
-                    let before = client.profile();
-                    if let Some(reply) = client.input(&text) {
-                        out.extend(format(mode, &Event::System(reply)));
+        let out: Vec<String> = tokio::select! {
+            read = read_line(&mut reader, &mut buf) => {
+                let Some(text) = read? else { return Ok(()) }; // klienten lukket
+                let text = text.trim();
+                match text {
+                    "/json" => {
+                        mode = Mode::Json;
+                        client.room_snapshot().iter().flat_map(|e| format(mode, e)).collect()
                     }
-                    let after = client.profile();
-                    if mode == Mode::Tui && after != before {
-                        out.push(me_line(&after));
+                    "/tui" => {
+                        // Gamle klienter venter på ME og USERS.
+                        mode = Mode::Legacy;
+                        client
+                            .room_snapshot()
+                            .iter()
+                            .filter(|e| matches!(e, Event::Me { .. } | Event::Users { .. }))
+                            .flat_map(|e| format(mode, e))
+                            .collect()
+                    }
+                    _ if !is_free(text) && !limiter.allow() => {
+                        if limiter.warned {
+                            Vec::new()
+                        } else {
+                            limiter.warned = true;
+                            format(mode, &Event::System {
+                                text: "Rolig nå! Du sender for mye. Vent litt.".into(),
+                                ts: now(),
+                            })
+                        }
+                    }
+                    _ => {
+                        let before = client.profile();
+                        let mut events = client.input(text);
+                        if mode == Mode::Legacy && client.profile() != before {
+                            events.push(Event::Me { profile: client.profile(), room: client.room() });
+                        }
+                        events.iter().flat_map(|e| format(mode, e)).collect()
                     }
                 }
             }
             event = client.recv() => {
-                let Some(event) = event else { return Ok(()) };
-                out.extend(format(mode, &event));
+                let Some(first) = event else { return Ok(()) };
+                // Ta med alt som allerede venter, så det blir én skriving i stedet for mange.
+                let mut out = Vec::new();
+                let mut next = Some(first);
+                let mut batch = 0;
+                while let Some((own, event)) = next {
+                    if !skip_own(mode, own, &event) {
+                        out.extend(format(mode, &event));
+                    }
+                    batch += 1;
+                    next = if batch < MAX_BATCH { client.try_recv() } else { None };
+                }
+                out
             }
+        };
+        write(&mut writer, out).await?;
+    }
+}
+
+/// Leser én linje, men aldri mer enn [`MAX_LINE`] byte. Ugyldig UTF-8 erstattes.
+/// `None` når klienten har lukket.
+///
+/// Trygg å avbryte i `select!`: en halv linje blir liggende i `buf`.
+async fn read_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<Option<String>> {
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(None);
         }
-        for line in out {
-            writer.write_all(format!("{line}\n").as_bytes()).await?;
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&chunk[..pos]);
+            reader.consume(pos + 1);
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(Some(line));
+        }
+        let n = chunk.len();
+        buf.extend_from_slice(chunk);
+        reader.consume(n);
+        if buf.len() > MAX_LINE {
+            anyhow::bail!("for lang linje");
         }
     }
 }
 
-/// Gjør en hendelse om til tekst for gitt modus. `None` = ikke vis.
-fn format(mode: Mode, event: &Event) -> Option<String> {
-    match (mode, event) {
-        (Mode::Plain, Event::Chat { from, text }) => Some(format!("{}: {text}", paint(from))),
-        (Mode::Plain, Event::System(text)) => Some(format!("\x1b[2m* {text}\x1b[0m")),
-        (Mode::Plain, Event::Roster(_)) => None,
-        (Mode::Tui, Event::Chat { from, text }) => {
-            Some(format!("MSG\t{}\t{}\t{text}", from.name, from.color))
+async fn write<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    lines: impl IntoIterator<Item = String>,
+) -> anyhow::Result<()> {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        writer.write_all(out.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// Hvilke av klientens egne hendelser den ikke skal få tilbake.
+/// JSON-klienten får egne meldinger (med tidsstempel) fra serveren,
+/// mens `nc` og gamle klienter viser det brukeren skrev selv.
+fn skip_own(mode: Mode, own: bool, event: &Event) -> bool {
+    own && match event {
+        // Du får ditt eget svar («Du heter nå …») direkte fra kommandoen.
+        Event::Typing { .. } | Event::System { .. } => true,
+        Event::Chat { .. } => mode != Mode::Json,
+        _ => false,
+    }
+}
+
+/// Gjør en hendelse om til linjer for gitt modus.
+fn format(mode: Mode, event: &Event) -> Vec<String> {
+    match mode {
+        Mode::Json => serde_json::to_string(event).into_iter().collect(),
+        Mode::Plain => plain(event),
+        Mode::Legacy => legacy(event),
+    }
+}
+
+fn plain(event: &Event) -> Vec<String> {
+    const DIM: &str = "\x1b[2m";
+    const RESET: &str = "\x1b[0m";
+    match event {
+        Event::Chat { from, text, .. } => vec![format!("{}: {text}", paint(from))],
+        Event::Action { from, text, .. } => {
+            vec![format!("✦ {} {}", paint(from), strip_md(text))]
         }
-        (Mode::Tui, Event::System(text)) => Some(format!("SYS\t{text}")),
-        (Mode::Tui, Event::Roster(users)) => {
+        Event::Private { from, to, text, .. } => vec![format!(
+            "\x1b[35m[privat]{RESET} {} → {to}: {text}",
+            paint(from)
+        )],
+        Event::System { text, .. } => vec![format!("{DIM}* {text}{RESET}")],
+        Event::History { events } if !events.is_empty() => {
+            let mut out = vec![format!("{DIM}── tidligere ──{RESET}")];
+            out.extend(events.iter().flat_map(plain));
+            out.push(format!("{DIM}── nå ──{RESET}"));
+            out
+        }
+        Event::Game { game: Some(game) } => board(game),
+        Event::Image {
+            from, w, h, data, ..
+        } => {
+            let mut out = vec![format!("{} delte et bilde:", paint(from))];
+            out.extend(ansi_image(*w, *h, data));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn legacy(event: &Event) -> Vec<String> {
+    match event {
+        Event::Me { profile, .. } => vec![format!("ME\t{}\t{}", profile.name, profile.color)],
+        Event::Chat { from, text, .. } => {
+            vec![format!("MSG\t{}\t{}\t{text}", from.name, from.color)]
+        }
+        Event::Action { from, text, .. } => {
+            vec![format!("SYS\t✦ {} {}", from.name, strip_md(text))]
+        }
+        Event::Private { from, to, text, .. } => {
+            vec![format!("SYS\t[privat] {} → {to}: {text}", from.name)]
+        }
+        Event::System { text, .. } => vec![format!("SYS\t{text}")],
+        Event::Users { users } => {
             let list: Vec<String> = users
                 .iter()
                 .map(|p| format!("{}:{}", p.name, p.color))
                 .collect();
-            Some(format!("USERS\t{}", list.join("\t")))
+            vec![format!("USERS\t{}", list.join("\t"))]
         }
+        Event::History { events } => events.iter().flat_map(legacy).collect(),
+        Event::Game { game: Some(game) } => board(game)
+            .iter()
+            .map(|l| format!("SYS\t{}", strip_ansi(l)))
+            .collect(),
+        Event::Image { from, .. } => vec![format!(
+            "SYS\t{} delte et bilde (oppdater klienten for å se det)",
+            from.name
+        )],
+        _ => Vec::new(),
     }
 }
 
-fn me_line(p: &Profile) -> String {
-    format!("ME\t{}\t{}", p.name, p.color)
+/// Tre på rad tegnet med tekst.
+fn board(g: &Ttt) -> Vec<String> {
+    let cells: Vec<char> = g.board.chars().collect();
+    let cell = |i: usize| match cells.get(i) {
+        Some('X') => "\x1b[1;31mX\x1b[0m".to_string(),
+        Some('O') => "\x1b[1;34mO\x1b[0m".to_string(),
+        _ => format!("\x1b[2m{}\x1b[0m", i + 1),
+    };
+    let row = |r: usize| {
+        format!(
+            "   {} │ {} │ {}",
+            cell(r * 3),
+            cell(r * 3 + 1),
+            cell(r * 3 + 2)
+        )
+    };
+    let status = match (&g.winner, g.over) {
+        (Some(w), _) => format!("🏆 {w} vant!"),
+        (None, true) => "Uavgjort.".to_string(),
+        _ => format!("{} sin tur (/ttt 1-9)", g.turn),
+    };
+    vec![
+        format!("Tre på rad: {} (X) mot {} (O)", g.x, g.o),
+        row(0),
+        "  ───┼───┼───".into(),
+        row(1),
+        "  ───┼───┼───".into(),
+        row(2),
+        status,
+    ]
+}
+
+/// Bilde tegnet med halve blokker: øvre piksel som forgrunn, nedre som bakgrunn.
+fn ansi_image(w: u16, h: u16, data: &str) -> Vec<String> {
+    let rgb = crate::protocol::decode_image(w, h, data);
+    let px = |x: u16, y: u16| rgb[y as usize * w as usize + x as usize];
+    (0..h.div_ceil(2))
+        .map(|row| {
+            let mut line = String::new();
+            for x in 0..w {
+                let [r, g, b] = px(x, row * 2);
+                let [r2, g2, b2] = if row * 2 + 1 < h {
+                    px(x, row * 2 + 1)
+                } else {
+                    [0, 0, 0]
+                };
+                line.push_str(&format!("\x1b[38;2;{r};{g};{b};48;2;{r2};{g2};{b2}m▀"));
+            }
+            line.push_str("\x1b[0m");
+            line
+        })
+        .collect()
+}
+
+fn strip_md(text: &str) -> String {
+    text.replace("**", "")
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_escape = false;
+    for c in text.chars() {
+        match (in_escape, c) {
+            (false, '\x1b') => in_escape = true,
+            (true, 'm') => in_escape = false,
+            (true, _) => {}
+            (false, c) => out.push(c),
+        }
+    }
+    out
 }
 
 /// Navnet i fet skrift og profilfargen, for terminaler som forstår ANSI.

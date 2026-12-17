@@ -62,7 +62,22 @@ async fn main() -> anyhow::Result<()> {
     print_connect_hints(bound);
     println!("Lytter på både TCP og UDP (QUIC) port {}.", bound.port());
 
-    let hub = Hub::new();
+    let history = std::env::var("CHAT_HISTORY").unwrap_or_else(|_| "chat-historikk.jsonl".into());
+    let hub = Hub::with_history(std::path::Path::new(&history))?;
+    println!("Historikk lagres i {history}.");
+    let mut hub = hub;
+    match std::env::var("ANTHROPIC_API_KEY") {
+        Ok(key) if !key.trim().is_empty() => {
+            let bot =
+                rust_chat::bot::Bot::new(key.trim().into(), std::env::var("CLAUDE_MODEL").ok())?;
+            println!(
+                "🤖 Claude-boten er på ({}). Skriv @claude i chatten.",
+                bot.model()
+            );
+            hub.enable_bot(bot);
+        }
+        _ => println!("Claude-boten er av. Start med ANTHROPIC_API_KEY satt for å slå den på."),
+    }
     tokio::try_join!(tcp::run(listener, hub.clone()), quic::run(endpoint, hub))?;
     Ok(())
 }

@@ -13,21 +13,25 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient.
 - Eierens venn bruker Windows og er på et annet nett. De bruker en gratis playit.gg-UDP-tunnel (TCP er Premium der) til port 8080 → klienten går over QUIC. Playit-agenten er bygd fra kilde i `~/Documents/GitHub/playit-agent` og kjører som macOS launch agent (`target/release/playit-cli uninstall` fjerner den). Tailscale er også installert som alternativ (Mac: 100.79.77.119)
 
 ## Struktur
-- `src/lib.rs`: `Hub` (broadcast av `Envelope{from_id, Event}`, `users: Mutex<BTreeMap<id, Profile>>`), `Client` (`input` tolker `/nick` `/farge` `/liste` `/hjelp` og returnerer privat svar; `recv` hopper over egne hendelser; `Drop` melder avgang). `COLORS`, `LOGO`, `validate_name`
-- `src/session.rs`: `serve(reader, writer, hub)` generisk over `AsyncRead`/`AsyncWrite`; modus `Plain` (nc, ANSI-farger) eller `Tui` etter `/tui`; `format(mode, event)`
-- `src/tcp.rs`: accept-loop → `session::serve`
-- `src/quic.rs`: quinn. `server_endpoint` (selvsignert rcgen-sertifikat), `run` (accept → `accept_bi` → `session::serve`), `connect` (klient, `AcceptAnyCert`-verifier). rustls med `ring` (ikke aws-lc-rs: krever CMake/NASM på Windows). Keep-alive 5 s, idle 30 s
-- `src/main.rs`: skriver logoen og tilkoblingshint, leser `CHAT_ADDR` (standard `127.0.0.1:8080`), kjører TCP og QUIC på samme portnummer
-- `src/bin/client/`: `main.rs` (`connect`: `udp://`/`tcp://` eller TCP 3 s → QUIC 5 s; `handshake` sender `/tui` og venter på «Velkommen»; hendelsesløkke + tester), `app.rs` (`App`, `on_server_line`), `ui.rs` (`draw`: logo, logg, sidepanel, input, footer)
-- `tests/broadcast.rs` (TCP, hjelpere `connect`, `expect_line`) og `tests/quic.rs` (QUIC ↔ TCP)
+- `src/hub.rs`: `Hub` (én `Mutex<State>` med brukere/rom/historikk/spill/tegnebrett; én broadcast av `Envelope{from_id, target: Everyone|Room|User, event}`), `Client` (`input` → kommandoer, returnerer svar kun til avsender; `room` caches i `Client` så `recv`/`try_recv` ikke låser; `Drop` melder avgang). `enable_bot`/`ask_bot`
+- `src/protocol.rs`: `Event` (serde, `#[serde(tag = "t")]`), `Profile`, `RoomInfo`, `Ttt`, `CANVAS_W/H`, `encode_image`/`decode_image`
+- `src/session.rs`: `serve` generisk over `AsyncRead`/`AsyncWrite`; moduser `Plain` (nc), `Json` (`/json`, ny klient), `Legacy` (`/tui`, klienter v0.1–v0.2). Spamgrense 15 linjer/5 s (ikke `/pixel`, `/typing`, `/key`), maks linje 32 kB, samler ventende hendelser i én skriving
+- `src/history.rs` (JSON-linjer på disk, `CHAT_HISTORY`, standard `chat-historikk.jsonl`), `src/games.rs` (terning, mynt, 8ball, `Ttt`), `src/e2e.rs` (X25519 + ChaCha20-Poly1305, `e2e:`-prefiks), `src/bot.rs` (Claude via reqwest, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, standard `claude-opus-5-5`, effort low, `fallbacks: "default"`)
+- `src/lib.rs`: `COLORS`, `LOGO`, `validate_name`, `validate_room`, `color_index`, `set_quiet`/`log`
+- `src/tcp.rs`, `src/quic.rs`: transporter. rustls med `ring` (ikke aws-lc-rs: krever CMake/NASM på Windows); reqwest bygges med `rustls-no-provider` og bruker samme ring-leverandør
+- `src/main.rs`: logo, hint, `CHAT_ADDR`, historikk, bot, TCP + QUIC på samme port
+- `src/bin/client/`: `main.rs` (tilkobling, hendelsesløkke med tast/mus/tikk, lokale kommandoer `/tema /tegn /bilde /emsg /nøkkel /avslutt`), `app.rs` (`App`, `on_event`, Tab-fullføring, historikk), `ui.rs` (`layout` brukes også til museklikk, intro, logg med rulling, rom, spill, tegnebrett), `markup.rs` (emoji, markdown, wrap), `theme.rs`
+- `src/bin/loadtest.rs`: `cargo run --release --bin loadtest -- 1000 10` (trenger `ulimit -n 10000`)
+- Tester: enhetstester i modulene, `tests/broadcast.rs` (TCP, gammel protokoll), `tests/quic.rs`, `tests/json.rs` (rom, spill, kryptering, typing)
 
-## Protokoll (TUI-modus, tabulatordelt)
-- Klient → server: første linje `/tui`, deretter én melding/kommando per linje
-- Server → klient: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
-- Navn: 1–16 tegn, bokstaver/tall/`-`/`_` (så de aldri inneholder tab eller `:`)
+## Protokoll
+- Klient → server: alltid ren tekst, én melding eller `/kommando` per linje. Interne kommandoer: `/json`, `/tui`, `/typing`, `/pixel x y [c]`, `/img w h hex`, `/key b64`, `/pubkey navn`, `/canvas`
+- Server → klient i JSON-modus: én `Event` per linje. Etter `/json` og `/join` kommer et øyeblikksbilde: `me`, `users`, `rooms`, `history`, `game`, `canvas`
+- Egne hendelser: `Typing` og `System` sendes aldri tilbake; egen `Chat` bare i JSON-modus
+- Gammel modus: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
 
 ## Status
-Ferdig: TCP-chat, terminalklient, logo, `/nick`, `/farge`, brukerliste, QUIC over UDP, releaser for Windows/Mac/Linux. Neste: passord + rate limiting (før serveren eksponeres mer), så flere rom. Veikart i README.md.
+v0.3.0 (ikke committet ennå per 2026-12-17): alt fra «100× kulere»-lista er bygget: rom, historikk, /msg, /emsg, /me, skriver-indikator, nevninger med pip, temaer, animert intro, markdown, emoji, rulling, Tab, terninger, tre på rad, bilder, tegnebrett, Claude-bot, spamgrense, lasttest (1000 klienter, 638k leveringer/s). Neste: SSH-tilgang (vennen på Windows slipper da nedlasting; Smart App Control blokkerer usignerte exe-filer), passord, graceful shutdown.
 
 ## Tokensparing
 - Ikke les `target/` eller `Cargo.lock`.

@@ -31,7 +31,7 @@ const SERVER_NAME: &str = "rust-chat";
 /// CMake og NASM for å bygges på Windows. `ring` mangler post-kvante-algoritmer,
 /// derfor er funksjonen merket som foreldet i rustls.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -70,15 +70,15 @@ pub async fn run(endpoint: Endpoint, hub: Hub) -> anyhow::Result<()> {
             let addr = incoming.remote_address();
             let result = async {
                 let conn = incoming.await?;
-                println!("[+] udp  {addr} koblet til");
+                crate::log(format_args!("[+] udp  {addr} koblet til"));
                 let (send, recv) = conn.accept_bi().await?;
                 session::serve(recv, send, hub).await
             }
             .await;
             if let Err(e) = result {
-                eprintln!("[!] udp  {addr}: {e}");
+                crate::log(format_args!("[!] udp  {addr}: {e}"));
             }
-            println!("[-] udp  {addr} koblet fra");
+            crate::log(format_args!("[-] udp  {addr} koblet fra"));
         });
     }
     Ok(())

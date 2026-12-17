@@ -1,0 +1,143 @@
+//! Det klienten og serveren sender til hverandre i JSON-modus.
+//!
+//! Klient → server er alltid ren tekst: én melding eller `/kommando` per linje.
+//! Server → klient er én JSON-hendelse per linje, f.eks.
+//! `{"t":"chat","from":{"name":"even","color":"blå"},"text":"hei","ts":1766000000}`.
+
+use serde::{Deserialize, Serialize};
+
+/// Tegnebrettets størrelse i ruter.
+pub const CANVAS_W: usize = 24;
+pub const CANVAS_H: usize = 12;
+
+/// Største bilde, i piksler. To piksler i høyden blir én tekstrad.
+pub const MAX_IMAGE_W: u16 = 48;
+pub const MAX_IMAGE_H: u16 = 48;
+
+/// Hvem en bruker er.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub color: String,
+}
+
+/// Et rom i romlista.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomInfo {
+    pub name: String,
+    pub users: usize,
+}
+
+/// Et spill tre på rad. `board` har 9 tegn: `X`, `O` eller mellomrom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ttt {
+    pub x: String,
+    pub o: String,
+    pub board: String,
+    pub turn: String,
+    pub winner: Option<String>,
+    pub over: bool,
+}
+
+/// Alt som kan skje i chatten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Event {
+    /// Din egen profil og rommet du er i.
+    Me {
+        profile: Profile,
+        room: String,
+    },
+    Chat {
+        from: Profile,
+        text: String,
+        ts: i64,
+    },
+    /// `/me`, terninger, myntkast og lignende.
+    Action {
+        from: Profile,
+        text: String,
+        ts: i64,
+    },
+    Private {
+        from: Profile,
+        to: String,
+        text: String,
+        ts: i64,
+    },
+    System {
+        text: String,
+        ts: i64,
+    },
+    /// Hvem som er i rommet ditt.
+    Users {
+        users: Vec<Profile>,
+    },
+    Rooms {
+        rooms: Vec<RoomInfo>,
+    },
+    /// De siste meldingene i rommet, sendt når du kommer inn.
+    History {
+        events: Vec<Event>,
+    },
+    Typing {
+        name: String,
+    },
+    /// Spillet i rommet, eller `None` hvis det ikke er noe spill.
+    Game {
+        game: Option<Ttt>,
+    },
+    /// Bilde som heksadesimal RGB, `w * h * 6` tegn.
+    Image {
+        from: Profile,
+        w: u16,
+        h: u16,
+        data: String,
+        ts: i64,
+    },
+    /// Hele tegnebrettet: `CANVAS_W * CANVAS_H` sifre, `0` = tom, `1`–`8` = farge.
+    Canvas {
+        cells: String,
+    },
+    Pixel {
+        x: u16,
+        y: u16,
+        c: u8,
+    },
+    /// Svar på `/pubkey`: en brukers offentlige nøkkel for ende-til-ende-kryptering.
+    Key {
+        name: String,
+        key: String,
+    },
+}
+
+/// Sekunder siden 1970, brukt som tidsstempel.
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Gjør bildedata (heksadesimal RGB) om til piksler. Ugyldige tegn blir svart.
+pub fn decode_image(w: u16, h: u16, data: &str) -> Vec<[u8; 3]> {
+    let bytes = data.as_bytes();
+    let hex = |i: usize| -> u8 {
+        bytes
+            .get(i..i + 2)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .unwrap_or(0)
+    };
+    (0..w as usize * h as usize)
+        .map(|p| [hex(p * 6), hex(p * 6 + 2), hex(p * 6 + 4)])
+        .collect()
+}
+
+/// Gjør piksler om til bildedata for [`Event::Image`].
+pub fn encode_image(pixels: &[[u8; 3]]) -> String {
+    pixels
+        .iter()
+        .map(|[r, g, b]| format!("{r:02x}{g:02x}{b:02x}"))
+        .collect()
+}

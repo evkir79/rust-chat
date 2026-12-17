@@ -7,6 +7,8 @@
 //! `udp://` foran adressen for å velge selv.
 
 mod app;
+mod markup;
+mod theme;
 mod ui;
 
 use std::time::Duration;
@@ -41,7 +43,7 @@ struct Link {
 /// Ber om TUI-formatet og venter på velkomstlinja. Først da vet vi at det
 /// faktisk er en chat-server i andre enden.
 async fn handshake(mut reader: Reader, mut writer: Writer) -> anyhow::Result<(Reader, Writer)> {
-    writer.write_all(b"/tui\n").await?;
+    writer.write_all(b"/json\n").await?;
     let wait_for_welcome = async {
         let mut line = String::new();
         loop {
@@ -109,12 +111,6 @@ async fn connect(input: &str) -> anyhow::Result<Link> {
     }
 }
 
-/// Alt som kan skje: en tast eller en linje fra serveren.
-enum AppEvent {
-    Key(event::KeyEvent),
-    Server(Option<String>), // None = serveren lukket tilkoblingen
-}
-
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_PORT: u16 = 8080;
 
@@ -177,7 +173,16 @@ async fn main() -> anyhow::Result<()> {
         quic,
     } = link;
     let terminal = ratatui::init();
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::EnableMouseCapture,
+        ratatui::crossterm::terminal::SetTitle("RUST CHAT")
+    );
     let result = run(terminal, reader, writer, label).await;
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::DisableMouseCapture
+    );
     ratatui::restore();
 
     // Si pent ha det over QUIC, så serveren ser at vi gikk med en gang.
@@ -186,6 +191,152 @@ async fn main() -> anyhow::Result<()> {
         let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
     }
     result
+}
+
+/// Alt som kan skje: en tast, musa, en linje fra serveren eller et klokketikk.
+enum AppEvent {
+    Key(event::KeyEvent),
+    Mouse(event::MouseEvent),
+    Server(Option<String>), // None = serveren lukket tilkoblingen
+}
+
+/// Hvor ofte skjermen tegnes på nytt for animasjoner.
+const FRAME: Duration = Duration::from_millis(40);
+/// Hvor ofte vi forteller at vi skriver.
+const TYPING_EVERY: Duration = Duration::from_secs(3);
+/// Største bilde vi sender, i piksler.
+const IMAGE_MAX: u32 = rust_chat::protocol::MAX_IMAGE_W as u32;
+
+async fn send(writer: &mut Writer, line: &str) -> anyhow::Result<()> {
+    writer.write_all(format!("{line}\n").as_bytes()).await?;
+    Ok(())
+}
+
+/// Leser et bilde fra disk og gjør det om til `/img b h data`.
+fn load_image(path: &str) -> anyhow::Result<String> {
+    // Dra-og-slipp i terminalen gir ofte fnutter eller `\ ` rundt stien.
+    let path = path.trim().trim_matches(['\'', '"']).replace("\\ ", " ");
+    let img = image::open(&path).map_err(|e| anyhow!("kunne ikke åpne {path}: {e}"))?;
+    let img = img.thumbnail(IMAGE_MAX, IMAGE_MAX).to_rgb8();
+    let pixels: Vec<[u8; 3]> = img.pixels().map(|p| p.0).collect();
+    Ok(format!(
+        "/img {} {} {}",
+        img.width(),
+        img.height(),
+        rust_chat::protocol::encode_image(&pixels)
+    ))
+}
+
+fn set_title(unseen: usize) {
+    let title = if unseen > 0 {
+        format!("({unseen}) RUST CHAT")
+    } else {
+        "RUST CHAT".into()
+    };
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::terminal::SetTitle(title)
+    );
+}
+
+/// Piper i terminalen (og får vinduet til å blinke i mange terminaler).
+fn bell() {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(b"\x07");
+    let _ = out.flush();
+}
+
+/// Hva hovedløkka skal gjøre etter en kommando.
+enum Flow {
+    Continue,
+    Quit,
+}
+
+/// Kommandoer klienten tar seg av selv. Resten sendes til serveren.
+async fn run_command(app: &mut App, writer: &mut Writer, text: &str) -> anyhow::Result<Flow> {
+    let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
+    let arg = arg.trim();
+    match cmd {
+        "/avslutt" | "/quit" | "/exit" => return Ok(Flow::Quit),
+        "/tema" | "/theme" => match theme::find(arg) {
+            Some(t) => {
+                app.theme = t;
+                app.system(format!("Tema: {}", t.name));
+            }
+            None => app.system(format!("Velg et tema: /tema <{}>", theme::names())),
+        },
+        "/tegn" | "/draw" => {
+            app.canvas_open = !app.canvas_open;
+            if app.canvas_open {
+                app.system("Tegnebrettet er åpent. Klikk og dra med musa. Esc eller /tegn lukker.");
+            }
+        }
+        "/bilde" | "/image" if arg.is_empty() => {
+            app.system("Skriv /bilde <fil>, eller dra en bildefil inn i terminalen.");
+        }
+        "/bilde" | "/image" => {
+            let path = arg.to_string();
+            match tokio::task::spawn_blocking(move || load_image(&path)).await? {
+                Ok(line) => send(writer, &line).await?,
+                Err(e) => app.system(e.to_string()),
+            }
+        }
+        "/emsg" => {
+            let Some((to, msg)) = arg.split_once(' ') else {
+                app.system("Skriv /emsg <navn> <melding> for en ende-til-ende-kryptert melding.");
+                return Ok(Flow::Continue);
+            };
+            let msg = markup::emojify(msg.trim());
+            let known = app
+                .keys
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(to))
+                .map(|(name, key)| (name.clone(), *key));
+            match known {
+                Some((name, key)) => {
+                    let sealed = app.identity.seal(&key, &msg);
+                    send(writer, &format!("/msg {name} {sealed}")).await?;
+                }
+                None => {
+                    // Hent nøkkelen først; meldingen sendes når den kommer.
+                    app.pending.push((to.to_string(), msg));
+                    send(writer, &format!("/pubkey {to}")).await?;
+                }
+            }
+        }
+        "/nøkkel" | "/key" => {
+            let mine = rust_chat::e2e::fingerprint(&app.identity.public());
+            app.system(format!("Ditt fingeravtrykk: {mine}"));
+            let peers: Vec<String> = app
+                .keys
+                .iter()
+                .map(|(n, k)| format!("{n}: {}", rust_chat::e2e::fingerprint(k)))
+                .collect();
+            for p in peers {
+                app.system(p);
+            }
+            app.system("Sammenlign fingeravtrykkene på et annet sted for å vite at ingen lytter.");
+        }
+        _ => send(writer, &markup::emojify(text)).await?,
+    }
+    Ok(Flow::Continue)
+}
+
+/// Sender krypterte meldinger som ventet på nøkkelen til `name`.
+async fn flush_pending(app: &mut App, writer: &mut Writer, name: &str) -> anyhow::Result<()> {
+    let Some(key) = app.keys.get(name).copied() else {
+        return Ok(());
+    };
+    let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut app.pending)
+        .into_iter()
+        .partition(|(to, _)| to.eq_ignore_ascii_case(name));
+    app.pending = waiting;
+    for (_, msg) in ready {
+        let sealed = app.identity.seal(&key, &msg);
+        send(writer, &format!("/msg {name} {sealed}")).await?;
+    }
+    Ok(())
 }
 
 async fn run(
@@ -208,13 +359,16 @@ async fn run(
         let _ = net_tx.send(AppEvent::Server(None));
     });
 
-    // Tastatur leses blokkerende, så det får sin egen tråd.
+    // Tastatur og mus leses blokkerende, så de får sin egen tråd.
     std::thread::spawn(move || {
         loop {
             if event::poll(Duration::from_millis(250)).unwrap_or(false) {
-                if let Ok(Event::Key(key)) = event::read()
-                    && tx.send(AppEvent::Key(key)).is_err()
-                {
+                let ev = match event::read() {
+                    Ok(Event::Key(key)) => AppEvent::Key(key),
+                    Ok(Event::Mouse(m)) => AppEvent::Mouse(m),
+                    _ => continue,
+                };
+                if tx.send(ev).is_err() {
                     return;
                 }
             } else if tx.is_closed() {
@@ -224,35 +378,129 @@ async fn run(
     });
 
     let mut app = App::new(server);
+    // Gi serveren vår offentlige nøkkel, så andre kan sende oss krypterte meldinger.
+    send(&mut writer, &format!("/key {}", app.identity.public_b64())).await?;
+
+    let mut frames = tokio::time::interval(FRAME);
+    let mut area = ratatui::layout::Rect::default();
+    let mut last_pixel = None;
+
     loop {
-        terminal.draw(|f| ui::draw(f, &app))?;
-        let Some(ev) = rx.recv().await else { break };
+        terminal.draw(|f| {
+            area = f.area();
+            ui::draw(f, &app);
+        })?;
+        let ev = tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = frames.tick() => continue,
+        };
         match ev {
-            AppEvent::Server(Some(line)) => app.on_server_line(&line),
+            AppEvent::Server(Some(line)) => {
+                let effect = app.on_server_line(&line);
+                if effect.notify {
+                    bell();
+                    set_title(app.unseen);
+                }
+                if let Some(name) = effect.key_for {
+                    flush_pending(&mut app, &mut writer, &name).await?;
+                }
+            }
             AppEvent::Server(None) => {
                 app.connected = false;
                 app.system("Serveren lukket tilkoblingen. Trykk Esc.");
             }
-            AppEvent::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Esc => break,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Enter => {
-                    let text = app.input.trim().to_string();
-                    app.input.clear();
-                    if !text.is_empty() && app.connected {
-                        writer.write_all(format!("{text}\n").as_bytes()).await?;
-                        // Kommandoer besvares av serveren; vanlige meldinger vises med en gang.
-                        if !text.starts_with('/') {
-                            app.own_message(text);
+            AppEvent::Mouse(m) => {
+                use event::{MouseButton, MouseEventKind as M};
+                let layout = ui::layout(area, &app);
+                let page = 3;
+                match m.kind {
+                    M::ScrollUp => app.scroll = (app.scroll + page).min(app.max_scroll.get()),
+                    M::ScrollDown => app.scroll = app.scroll.saturating_sub(page),
+                    M::Down(button) | M::Drag(button) => {
+                        let erase = button == MouseButton::Right;
+                        if let Some(cell) = layout
+                            .canvas
+                            .and_then(|r| ui::canvas_cell(r, m.column, m.row))
+                        {
+                            // Ikke send samme rute igjen og igjen mens musa står stille.
+                            if last_pixel != Some((cell, erase)) && app.connected {
+                                last_pixel = Some((cell, erase));
+                                let c = if erase { " 0" } else { "" };
+                                send(&mut writer, &format!("/pixel {} {}{c}", cell.0, cell.1))
+                                    .await?;
+                            }
+                        } else if matches!(m.kind, M::Down(MouseButton::Left))
+                            && let Some(room) =
+                                layout.rooms.and_then(|r| ui::room_at(r, &app, m.row))
+                            && room != app.room
+                        {
+                            send(&mut writer, &format!("/join {room}")).await?;
                         }
                     }
+                    M::Up(_) => last_pixel = None,
+                    _ => {}
                 }
-                KeyCode::Backspace => {
-                    app.input.pop();
+            }
+            AppEvent::Key(key) if key.kind == KeyEventKind::Press => {
+                if app.in_intro() {
+                    app.intro_done = true; // en tast hopper over animasjonen
+                    continue;
                 }
-                KeyCode::Char(c) => app.input.push(c),
-                _ => {}
-            },
+                let board = app.input.is_empty() && app.my_turn();
+                let half_page = (area.height / 3).max(3) as usize;
+                match key.code {
+                    KeyCode::Esc if app.canvas_open => app.canvas_open = false,
+                    KeyCode::Esc => break,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Enter if board => {
+                        send(&mut writer, &format!("/ttt {}", app.game_cursor + 1)).await?;
+                    }
+                    KeyCode::Enter => {
+                        let text = app.take_input();
+                        set_title(0);
+                        app.scroll = 0;
+                        if text.is_empty() {
+                        } else if !app.connected {
+                            app.system("Ikke tilkoblet.");
+                        } else if text.starts_with('/') {
+                            if let Flow::Quit = run_command(&mut app, &mut writer, &text).await? {
+                                break;
+                            }
+                        } else {
+                            send(&mut writer, &markup::emojify(&text)).await?;
+                            app.last_typing_sent = None;
+                        }
+                    }
+                    KeyCode::Left if board => app.move_game_cursor(-1, 0),
+                    KeyCode::Right if board => app.move_game_cursor(1, 0),
+                    KeyCode::Up if board => app.move_game_cursor(0, -1),
+                    KeyCode::Down if board => app.move_game_cursor(0, 1),
+                    KeyCode::Up => app.history_step(true),
+                    KeyCode::Down => app.history_step(false),
+                    KeyCode::PageUp => {
+                        app.scroll = (app.scroll + half_page).min(app.max_scroll.get());
+                    }
+                    KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(half_page),
+                    KeyCode::Home => app.scroll = app.max_scroll.get(),
+                    KeyCode::End => app.scroll = 0,
+                    KeyCode::Tab => app.complete(),
+                    KeyCode::Backspace => app.backspace(),
+                    KeyCode::Char(c) => {
+                        app.type_char(c);
+                        let due = app
+                            .last_typing_sent
+                            .is_none_or(|t| t.elapsed() > TYPING_EVERY);
+                        if due && app.connected && !app.input.starts_with('/') {
+                            app.last_typing_sent = Some(std::time::Instant::now());
+                            send(&mut writer, "/typing").await?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             AppEvent::Key(_) => {}
         }
     }
@@ -298,26 +546,80 @@ mod tests {
     }
 
     fn demo_app() -> App {
+        use rust_chat::protocol::{Event as E, RoomInfo, now};
+        let p = |name: &str, color: &str| rust_chat::Profile {
+            name: name.into(),
+            color: color.into(),
+        };
         let mut app = App::new("127.0.0.1:8080".into());
-        app.on_server_line("ME\teven\tblå");
-        app.on_server_line("USERS\teven:blå\tkari:rosa\tola:grønn");
-        app.on_server_line("SYS\tkari kom inn");
-        app.on_server_line("MSG\tkari\trosa\thei alle sammen!");
-        app.own_message("heisann kari".into());
-        app.on_server_line("MSG\tola\tgrønn\tkult design");
+        app.intro_done = true;
+        for e in [
+            E::Me {
+                profile: p("even", "blå"),
+                room: "lobby".into(),
+            },
+            E::Users {
+                users: vec![p("even", "blå"), p("kari", "rosa"), p("ola", "grønn")],
+            },
+            E::Rooms {
+                rooms: vec![
+                    RoomInfo {
+                        name: "lobby".into(),
+                        users: 3,
+                    },
+                    RoomInfo {
+                        name: "spill".into(),
+                        users: 1,
+                    },
+                ],
+            },
+            E::System {
+                text: "kari kom inn".into(),
+                ts: now(),
+            },
+            E::Chat {
+                from: p("kari", "rosa"),
+                text: "hei alle sammen! :fire:".into(),
+                ts: now(),
+            },
+            E::Chat {
+                from: p("even", "blå"),
+                text: "heisann **kari**".into(),
+                ts: now(),
+            },
+            E::Action {
+                from: p("ola", "grønn"),
+                text: "kaster 🎲 2d6: 3 + 4 = **7**".into(),
+                ts: now(),
+            },
+            E::Chat {
+                from: p("ola", "grønn"),
+                text: "@even se her".into(),
+                ts: now(),
+            },
+            E::Typing {
+                name: "kari".into(),
+            },
+        ] {
+            app.on_event(e, true);
+        }
         app.input = "skriver…".into();
         app
     }
 
     #[test]
     fn draws_logo_messages_and_users() {
-        let screen = render(&demo_app(), 80, 24);
+        let screen = render(&demo_app(), 100, 30);
         println!("{screen}");
         assert!(screen.contains("██████╗ ██╗   ██╗"));
-        assert!(screen.contains("kari  hei alle sammen!"));
+        assert!(screen.contains("kari  hei alle sammen! :fire:"));
         assert!(screen.contains("▸ even  heisann kari"));
-        assert!(screen.contains("pålogget (3)"));
+        assert!(screen.contains("✦ ola kaster"));
+        assert!(screen.contains("★ ola  @even se her"));
+        assert!(screen.contains("her (3)"));
+        assert!(screen.contains("▸ #lobby"));
         assert!(screen.contains("● even (deg)"));
+        assert!(screen.contains("kari skriver"));
         assert!(screen.contains("✎ even"));
     }
 

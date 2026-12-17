@@ -1,21 +1,62 @@
-//! Tilstanden til klienten, og tolking av linjene serveren sender.
+//! Tilstanden til klienten, og tolking av hendelsene serveren sender.
 
-use chrono::Local;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use chrono::{Local, TimeZone};
 use ratatui::style::Color;
+use rust_chat::e2e::{self, Identity};
+use rust_chat::protocol::{CANVAS_H, CANVAS_W, Event, RoomInfo, Ttt, decode_image};
 use rust_chat::{Profile, color_rgb};
 
-/// Én linje i chatloggen.
+use crate::markup;
+use crate::theme::Theme;
+
+/// Hvor lenge «skriver …» vises etter siste tastetrykk hos den andre.
+pub const TYPING_SHOWN: Duration = Duration::from_secs(4);
+/// Hvor lenge oppstartsanimasjonen varer.
+pub const INTRO: Duration = Duration::from_millis(1800);
+const MAX_ENTRIES: usize = 500;
+
+/// Kommandoene Tab kan fullføre.
+pub const COMMANDS: [&str; 20] = [
+    "/nick", "/farge", "/join", "/rom", "/liste", "/msg", "/me", "/roll", "/flip", "/8ball",
+    "/ttt", "/tegn", "/tøm", "/bilde", "/tema", "/hjelp", "/emsg", "/avslutt", "/hvem", "/mynt",
+];
+
+/// Én ting i chatloggen.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     Chat {
         time: String,
-        name: String,
-        color: Color,
+        from: Profile,
         text: String,
         mine: bool,
+        mention: bool,
+    },
+    Action {
+        time: String,
+        from: Profile,
+        text: String,
+    },
+    Private {
+        time: String,
+        from: Profile,
+        to: String,
+        text: String,
+        mine: bool,
+        encrypted: bool,
     },
     System {
         time: String,
         text: String,
+    },
+    Image {
+        time: String,
+        from: Profile,
+        w: u16,
+        h: u16,
+        pixels: Vec<[u8; 3]>,
     },
 }
 
@@ -23,10 +64,43 @@ pub enum Entry {
 pub struct App {
     pub server: String,
     pub me: Option<Profile>,
+    pub room: String,
     pub connected: bool,
     pub entries: Vec<Entry>,
     pub users: Vec<Profile>,
+    pub rooms: Vec<RoomInfo>,
+    pub typing: HashMap<String, Instant>,
+    pub game: Option<Ttt>,
+    /// Ruten (0–8) som er valgt med piltastene.
+    pub game_cursor: usize,
+    pub canvas: Vec<u8>,
+    pub canvas_open: bool,
+    pub theme: Theme,
+    pub started: Instant,
+    pub intro_done: bool,
     pub input: String,
+    pub history: Vec<String>,
+    pub history_pos: Option<usize>,
+    /// Hvor mange linjer opp fra bunnen loggen er rullet.
+    pub scroll: usize,
+    /// Hvor langt det går an å rulle, satt av tegnekoden.
+    pub max_scroll: std::cell::Cell<usize>,
+    /// Nevninger og privatmeldinger siden du sist skrev noe.
+    pub unseen: usize,
+    tab: Option<TabState>,
+    pub last_typing_sent: Option<Instant>,
+    /// Nøkkelparet for ende-til-ende-krypterte private meldinger.
+    pub identity: Identity,
+    /// Offentlige nøkler vi har fått fra serveren, per navn.
+    pub keys: HashMap<String, [u8; 32]>,
+    /// Krypterte meldinger som venter på mottakerens nøkkel: (navn, tekst).
+    pub pending: Vec<(String, String)>,
+}
+
+struct TabState {
+    before: String,
+    matches: Vec<String>,
+    index: usize,
 }
 
 /// Gjør et fargenavn fra serveren om til en terminalfarge.
@@ -36,8 +110,33 @@ pub fn color(name: &str) -> Color {
         .unwrap_or(Color::White)
 }
 
+/// Farge nummer `c` på tegnebrettet (1–8), eller `None` for tom rute.
+pub fn canvas_color(c: u8) -> Option<Color> {
+    rust_chat::COLORS
+        .get((c as usize).checked_sub(1)?)
+        .map(|(_, [r, g, b])| Color::Rgb(*r, *g, *b))
+}
+
+fn clock(ts: i64) -> String {
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(Local::now)
+        .format("%H:%M")
+        .to_string()
+}
+
 fn now() -> String {
     Local::now().format("%H:%M").to_string()
+}
+
+/// Det som skal skje etter en hendelse fra serveren.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Effect {
+    /// Noen nevnte deg eller sendte deg en privat melding: pip!
+    pub notify: bool,
+    /// Vi fikk nøkkelen til denne brukeren, så ventende `/emsg` kan sendes.
+    pub key_for: Option<String>,
 }
 
 impl App {
@@ -45,80 +144,387 @@ impl App {
         Self {
             server,
             me: None,
+            room: "lobby".into(),
             connected: true,
             entries: Vec::new(),
             users: Vec::new(),
+            rooms: Vec::new(),
+            typing: HashMap::new(),
+            game: None,
+            game_cursor: 4,
+            canvas: vec![0; CANVAS_W * CANVAS_H],
+            canvas_open: false,
+            theme: Theme::default(),
+            started: Instant::now(),
+            intro_done: false,
             input: String::new(),
+            history: Vec::new(),
+            history_pos: None,
+            scroll: 0,
+            max_scroll: std::cell::Cell::new(0),
+            unseen: 0,
+            tab: None,
+            last_typing_sent: None,
+            identity: Identity::new(),
+            keys: HashMap::new(),
+            pending: Vec::new(),
         }
+    }
+
+    pub fn my_name(&self) -> Option<&str> {
+        self.me.as_ref().map(|p| p.name.as_str())
     }
 
     pub fn my_color(&self) -> Color {
         self.me.as_ref().map_or(Color::White, |p| color(&p.color))
     }
 
+    /// Hvor langt oppstartsanimasjonen har kommet, 0.0–1.0.
+    pub fn intro_progress(&self) -> f32 {
+        if self.intro_done {
+            return 1.0;
+        }
+        (self.started.elapsed().as_secs_f32() / INTRO.as_secs_f32()).min(1.0)
+    }
+
+    pub fn in_intro(&self) -> bool {
+        self.intro_progress() < 1.0
+    }
+
     pub fn system(&mut self, text: impl Into<String>) {
-        self.entries.push(Entry::System {
+        self.push(Entry::System {
             time: now(),
             text: text.into(),
         });
     }
 
-    /// Legger til en melding vi selv skrev.
-    pub fn own_message(&mut self, text: String) {
-        let name = self.me.as_ref().map_or("du".into(), |p| p.name.clone());
-        self.entries.push(Entry::Chat {
-            time: now(),
-            name,
-            color: self.my_color(),
-            text,
-            mine: true,
-        });
+    fn push(&mut self, entry: Entry) {
+        self.entries.push(entry);
+        if self.entries.len() > MAX_ENTRIES {
+            self.entries.drain(..self.entries.len() - MAX_ENTRIES);
+        }
+        // Står du og leser eldre meldinger, blir du stående der.
+        if self.scroll > 0 {
+            self.scroll += 1;
+        }
     }
 
-    /// Tolker én linje fra serveren (se protokollen i `src/tcp.rs`).
-    pub fn on_server_line(&mut self, line: &str) {
-        let (kind, rest) = line.split_once('\t').unwrap_or((line, ""));
-        match kind {
-            "ME" => {
-                if let Some((name, color)) = rest.split_once('\t') {
-                    let first = self.me.is_none();
-                    self.me = Some(Profile {
-                        name: name.into(),
-                        color: color.into(),
-                    });
-                    if first {
-                        self.system(format!(
-                            "Du er {name}. Bytt navn med /nick og farge med /farge."
-                        ));
-                    }
-                }
-            }
-            "MSG" => {
-                let mut parts = rest.splitn(3, '\t');
-                if let (Some(name), Some(c), Some(text)) =
-                    (parts.next(), parts.next(), parts.next())
-                {
-                    self.entries.push(Entry::Chat {
-                        time: now(),
-                        name: name.into(),
-                        color: color(c),
-                        text: text.into(),
-                        mine: false,
-                    });
-                }
-            }
-            "SYS" => self.system(rest),
-            "USERS" => {
-                self.users = rest
-                    .split('\t')
-                    .filter_map(|u| u.split_once(':'))
-                    .map(|(name, color)| Profile {
-                        name: name.into(),
-                        color: color.into(),
-                    })
-                    .collect();
-            }
-            _ => {} // ren tekst sendt før serveren fikk /tui; ignoreres
+    /// Navn på de som skriver akkurat nå, unntatt deg selv.
+    pub fn typing_now(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .typing
+            .iter()
+            .filter(|(name, t)| t.elapsed() < TYPING_SHOWN && Some(name.as_str()) != self.my_name())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Er det din tur i et spill her, så piltastene styrer brettet?
+    pub fn my_turn(&self) -> bool {
+        matches!((&self.game, self.my_name()), (Some(g), Some(me)) if !g.over && g.turn == me)
+    }
+
+    /// Tolker én linje fra serveren. Linjer som ikke er JSON (velkomsten) ignoreres.
+    pub fn on_server_line(&mut self, line: &str) -> Effect {
+        match serde_json::from_str::<Event>(line) {
+            Ok(event) => self.on_event(event, true),
+            Err(_) => Effect::default(),
         }
+    }
+
+    /// `live` er `false` for historikk: den skal ikke pipe.
+    pub fn on_event(&mut self, event: Event, live: bool) -> Effect {
+        let mut effect = Effect::default();
+        let me = self.my_name().map(str::to_owned);
+        match event {
+            Event::Me { profile, room } => {
+                let first = self.me.is_none();
+                self.me = Some(profile);
+                if room != self.room {
+                    self.room = room;
+                    self.game_cursor = 4;
+                }
+                if first {
+                    self.system("Skriv /hjelp for kommandoer. Tab fullfører, /tema bytter farger.");
+                }
+            }
+            Event::Chat { from, text, ts } => {
+                self.typing.remove(&from.name);
+                let mine = me.as_deref() == Some(from.name.as_str());
+                let mention = !mine && me.as_deref().is_some_and(|m| markup::mentions(&text, m));
+                effect.notify = live && mention;
+                self.push(Entry::Chat {
+                    time: clock(ts),
+                    from,
+                    text,
+                    mine,
+                    mention,
+                });
+            }
+            Event::Action { from, text, ts } => self.push(Entry::Action {
+                time: clock(ts),
+                from,
+                text,
+            }),
+            Event::Private { from, to, text, ts } => {
+                let mine = me.as_deref() == Some(from.name.as_str());
+                effect.notify = live && !mine;
+                let encrypted = e2e::is_sealed(&text);
+                let text = if encrypted {
+                    let peer = if mine { self.keys.get(&to) } else { None };
+                    self.identity
+                        .open(&text, peer)
+                        .unwrap_or_else(|| "🔒 (kunne ikke dekryptere)".into())
+                } else {
+                    text
+                };
+                self.push(Entry::Private {
+                    time: clock(ts),
+                    from,
+                    to,
+                    text,
+                    mine,
+                    encrypted,
+                });
+            }
+            Event::System { text, ts } => self.push(Entry::System {
+                time: clock(ts),
+                text,
+            }),
+            Event::Users { users } => self.users = users,
+            Event::Rooms { rooms } => self.rooms = rooms,
+            Event::History { events } => {
+                self.entries.clear();
+                self.scroll = 0;
+                let had_history = !events.is_empty();
+                for e in events {
+                    self.on_event(e, false);
+                }
+                if had_history {
+                    self.system(format!("── tidligere i #{} ──", self.room));
+                }
+            }
+            Event::Typing { name } => {
+                self.typing.insert(name, Instant::now());
+            }
+            Event::Game { game } => self.game = game,
+            Event::Image {
+                from,
+                w,
+                h,
+                data,
+                ts,
+            } => self.push(Entry::Image {
+                time: clock(ts),
+                pixels: decode_image(w, h, &data),
+                from,
+                w,
+                h,
+            }),
+            Event::Canvas { cells } => {
+                self.canvas = cells.bytes().map(|b| b.saturating_sub(b'0')).collect();
+                self.canvas.resize(CANVAS_W * CANVAS_H, 0);
+            }
+            Event::Key { name, key } => {
+                if let Some(key) = e2e::parse_key(&key) {
+                    self.keys.insert(name.clone(), key);
+                    effect.key_for = Some(name);
+                }
+            }
+            Event::Pixel { x, y, c } => {
+                if let Some(cell) = self.canvas.get_mut(y as usize * CANVAS_W + x as usize) {
+                    *cell = c;
+                }
+            }
+        }
+        if effect.notify {
+            self.unseen += 1;
+        }
+        effect
+    }
+
+    /// Flytter markøren på brettet med piltastene.
+    pub fn move_game_cursor(&mut self, dx: i32, dy: i32) {
+        let x = (self.game_cursor % 3) as i32 + dx;
+        let y = (self.game_cursor / 3) as i32 + dy;
+        self.game_cursor = (y.clamp(0, 2) * 3 + x.clamp(0, 2)) as usize;
+    }
+
+    // ── Inndatafeltet ──────────────────────────────────────────────
+
+    /// Tar ut linjen som skal sendes og husker den i historikken.
+    pub fn take_input(&mut self) -> String {
+        let text = std::mem::take(&mut self.input).trim().to_string();
+        self.tab = None;
+        self.history_pos = None;
+        if !text.is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+        }
+        self.unseen = 0;
+        text
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        self.tab = None;
+        self.input.push(c);
+    }
+
+    pub fn backspace(&mut self) {
+        self.tab = None;
+        self.input.pop();
+    }
+
+    /// Pil opp og ned blar i det du har skrevet før.
+    pub fn history_step(&mut self, up: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match (self.history_pos, up) {
+            (None, true) => Some(self.history.len() - 1),
+            (None, false) => None,
+            (Some(p), true) => Some(p.saturating_sub(1)),
+            (Some(p), false) if p + 1 < self.history.len() => Some(p + 1),
+            (Some(_), false) => None,
+        };
+        self.history_pos = pos;
+        self.input = pos.map_or_else(String::new, |p| self.history[p].clone());
+    }
+
+    /// Tab fullfører kommandoer, navn, `@navn` og `#rom`. Trykk igjen for neste treff.
+    pub fn complete(&mut self) {
+        if let Some(tab) = &mut self.tab {
+            tab.index = (tab.index + 1) % tab.matches.len();
+            self.input = format!("{}{}", tab.before, tab.matches[tab.index]);
+            return;
+        }
+        let split = self.input.rfind(' ').map_or(0, |i| i + 1);
+        let (before, word) = self.input.split_at(split);
+        let word_lower = word.to_lowercase();
+        let candidates: Vec<String> = if before.is_empty() && word.starts_with('/') {
+            COMMANDS.iter().map(|c| format!("{c} ")).collect()
+        } else if word.starts_with('@') {
+            self.users.iter().map(|u| format!("@{} ", u.name)).collect()
+        } else if word.starts_with('#') {
+            self.rooms.iter().map(|r| format!("#{} ", r.name)).collect()
+        } else {
+            self.users.iter().map(|u| format!("{} ", u.name)).collect()
+        };
+        let me = self.my_name().unwrap_or_default();
+        let matches: Vec<String> = candidates
+            .into_iter()
+            .filter(|c| {
+                c.to_lowercase().starts_with(&word_lower) && c.trim().trim_start_matches('@') != me
+            })
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let before = before.to_string();
+        self.input = format!("{before}{}", matches[0]);
+        if matches.len() > 1 {
+            self.tab = Some(TabState {
+                before,
+                matches,
+                index: 0,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_chat::protocol::now as ts;
+
+    fn p(name: &str) -> Profile {
+        Profile {
+            name: name.into(),
+            color: "blå".into(),
+        }
+    }
+
+    fn app() -> App {
+        let mut app = App::new("test".into());
+        app.on_event(
+            Event::Me {
+                profile: p("even"),
+                room: "lobby".into(),
+            },
+            true,
+        );
+        app.on_event(
+            Event::Users {
+                users: vec![p("even"), p("kari"), p("karl")],
+            },
+            true,
+        );
+        app
+    }
+
+    #[test]
+    fn mention_notifies_but_history_does_not() {
+        let mut app = app();
+        let hi = Event::Chat {
+            from: p("kari"),
+            text: "hei @even".into(),
+            ts: ts(),
+        };
+        assert!(app.on_event(hi.clone(), true).notify);
+        assert!(
+            !app.on_event(Event::History { events: vec![hi] }, true)
+                .notify
+        );
+        assert!(matches!(app.entries[0], Entry::Chat { mention: true, .. }));
+    }
+
+    #[test]
+    fn tab_completes_commands_and_names() {
+        let mut app = app();
+        app.input = "/ni".into();
+        app.complete();
+        assert_eq!(app.input, "/nick ");
+        app.input = "hei @ka".into();
+        app.complete();
+        assert_eq!(app.input, "hei @kari ");
+        app.complete();
+        assert_eq!(app.input, "hei @karl ");
+    }
+
+    #[test]
+    fn input_history() {
+        let mut app = app();
+        for t in ["en", "to"] {
+            app.input = t.into();
+            app.take_input();
+        }
+        app.history_step(true);
+        assert_eq!(app.input, "to");
+        app.history_step(true);
+        assert_eq!(app.input, "en");
+        app.history_step(false);
+        app.history_step(false);
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn pixels_and_typing() {
+        let mut app = app();
+        app.on_event(Event::Pixel { x: 2, y: 1, c: 5 }, true);
+        assert_eq!(app.canvas[CANVAS_W + 2], 5);
+        app.on_event(
+            Event::Typing {
+                name: "kari".into(),
+            },
+            true,
+        );
+        app.on_event(
+            Event::Typing {
+                name: "even".into(),
+            },
+            true,
+        );
+        assert_eq!(app.typing_now(), ["kari"]);
     }
 }

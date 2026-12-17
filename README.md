@@ -1,26 +1,44 @@
 # rust-chat
 
-En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen terminalklient laget med [ratatui](https://ratatui.rs). Mange klienter kan koble seg til samtidig, velge navn og farge, og se hvem som er pålogget.
+En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen terminalklient laget med [ratatui](https://ratatui.rs). Rom, private meldinger med ende-til-ende-kryptering, spill, felles tegnebrett, bildedeling og en Claude-bot, alt i terminalen. Over TCP og QUIC (UDP), og testet med 1000 samtidige klienter.
 
 ```
-     ██████╗ ██╗   ██╗███████╗████████╗     ██████╗██╗  ██╗ █████╗ ████████╗
-     ██╔══██╗██║   ██║██╔════╝╚══██╔══╝    ██╔════╝██║  ██║██╔══██╗╚══██╔══╝
-     ██████╔╝██║   ██║███████╗   ██║       ██║     ███████║███████║   ██║
-     ██╔══██╗██║   ██║╚════██║   ██║       ██║     ██╔══██║██╔══██║   ██║
-     ██║  ██║╚██████╔╝███████║   ██║       ╚██████╗██║  ██║██║  ██║   ██║
-     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝        ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝
+               ██████╗ ██╗   ██╗███████╗████████╗     ██████╗██╗  ██╗ █████╗ ████████╗
+               ██╔══██╗██║   ██║██╔════╝╚══██╔══╝    ██╔════╝██║  ██║██╔══██╗╚══██╔══╝
+               ██████╔╝██║   ██║███████╗   ██║       ██║     ███████║███████║   ██║
+               ██╔══██╗██║   ██║╚════██║   ██║       ██║     ██╔══██║██╔══██║   ██║
+               ██║  ██║╚██████╔╝███████║   ██║       ╚██████╗██║  ██║██║  ██║   ██║
+               ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝        ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝
 
-╭ meldinger ───────────────────────────────────────────╮╭ pålogget (3) ────────╮
-│ 18:46 • kari kom inn                                 ││ ● even (deg)         │
-│ 18:46   kari  hei alle sammen!                       ││ ● kari               │
-│ 18:46 ▸ even  heisann kari                           ││ ● ola                │
-│ 18:46   ola  kult design                             ││                      │
-╰──────────────────────────────────────────────────────╯╰──────────────────────╯
-╭ ✎ even ──────────────────────────────────────────────────────────────────────╮
-│ skriver…                                                                     │
-╰──────────────────────────────────────────────────────────────────────────────╯
- Enter send  /nick navn  /farge farge  /hjelp  Esc avslutt     ● 127.0.0.1:8080
+╭ #lobby ─────────────────────────────────────────────────────╮╭ rom · /join ───────────╮
+│ 20:21 • kari kom inn                                        ││ ▸ #lobby  3            │
+│ 20:21   kari  hei alle sammen! 🔥                            ││   #spill  1            │
+│ 20:21 ▸ even  heisann kari                                  │╰────────────────────────╯
+│ 20:21 ✦ ola kaster 🎲 2d6: 3 + 4 = 7                         │╭ her (4) ───────────────╮
+│ 20:21 ★ ola  @even se her                                   ││ ● even (deg)           │
+│ 20:22   claude  En borrow checker sjekker at referanser     ││ ● kari ✎               │
+│               aldri lever lenger enn dataene de peker på.   ││ ● ola                  │
+│                                                             ││ ● claude 🤖            │
+╰ kari skriver...  ───────────────────────────────────────────╯╰────────────────────────╯
+╭ ✎ even ─────────────────────────────────────────────────────────────────────────────────╮
+│ skriv en melding, eller / for kommandoer                                                │
+╰─────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send  Tab fullfør  PgUp/PgDn rull  /hjelp  Esc avslutt         🔔 1 ● 127.0.0.1:8080
 ```
+
+## Funksjoner
+
+- **Animert oppstart**: logoen tegnes inn med en fargeovergang, og fem temaer kan byttes med `/tema` (rust, synthwave, matrix, nord, sol)
+- **Rom**: `/join spill`, romliste i sidepanelet (klikk for å bytte), historikk per rom som lagres på disk
+- **@nevninger**: linjen lyser opp, terminalen piper og vinduets tittel viser antall uleste
+- **«skriver …»** med animerte prikker, `/me`, markdown (`**fet**`, `*kursiv*`, `` `kode` ``, lenker) og emoji-snarveier (`:fire:` → 🔥, `:rust:` → 🦀)
+- **Private meldinger** med `/msg`, og **ende-til-ende-krypterte** med `/emsg` (X25519 + ChaCha20-Poly1305: serveren ser bare chiffertekst)
+- **Spill**: tre på rad med piltastene (`/ttt kari`), terninger (`/roll 2d6`), myntkast og den magiske kula
+- **Felles tegnebrett** (`/tegn`): tegn med musa sammen med alle i rommet
+- **Bilder** (`/bilde katt.png`): blir fargede halvblokker i terminalen, også for `nc`-brukere
+- **Claude-bot**: skriv `@claude hva er en borrow checker?` og få svar rett i chatten
+- **Mus og tastatur**: rulling med musehjul og PgUp/PgDn, Tab fullfører kommandoer, navn og rom, pil opp henter forrige melding
+- **Robust**: spamgrense, begrenset linjelengde, gamle klienter (v0.1–v0.2) virker fortsatt
 
 ## Last ned (uten Rust)
 
@@ -72,8 +90,48 @@ git tag v0.2.0 && git push origin v0.2.0
 |---|---|
 | `/nick <navn>` | Bytter brukernavn (1–16 tegn, unikt) |
 | `/farge <farge>` | Bytter profilfarge: rød, oransje, gul, grønn, cyan, blå, lilla, rosa |
-| `/liste` | Viser hvem som er pålogget |
-| `/hjelp` | Viser kommandoene |
+| `/join <rom>`, `/rom` | Bytter rom, viser romlista |
+| `/liste` | Viser hvem som er i rommet |
+| `/msg <navn> <tekst>` | Privat melding |
+| `/emsg <navn> <tekst>` | Ende-til-ende-kryptert privat melding (terminalklienten) |
+| `/nøkkel` | Viser fingeravtrykk av krypteringsnøklene, så dere kan sjekke dem |
+| `/me <handling>` | `✦ even danser` |
+| `/roll [2d6]`, `/flip`, `/8ball <spørsmål>` | Terninger, myntkast og den magiske kula |
+| `/ttt <navn>`, `/ttt <1-9>`, `/ttt slutt` | Tre på rad (eller piltaster + Enter i klienten) |
+| `/tegn`, `/tøm` | Åpner og tømmer tegnebrettet |
+| `/bilde <fil>` | Deler et bilde (PNG, JPEG, GIF, WebP) |
+| `/tema <navn>` | Bytter fargetema |
+| `@claude …` | Spør Claude-boten |
+| `/hjelp`, `/avslutt` | Hjelp og avslutt |
+
+## Claude-boten
+
+Start serveren med en API-nøkkel fra [Claude Console](https://platform.claude.com), så dukker `claude` opp i alle rom:
+
+```bash
+ANTHROPIC_API_KEY=... cargo run
+```
+
+Boten bruker `claude-opus-5-5` (kan endres med `CLAUDE_MODEL`), ser de 30 siste meldingene i rommet og svarer én person om gangen. Den bruker API-ets `fallbacks`, så en forespørsel som avvises av en sikkerhetsregel prøves på en annen modell. Uten nøkkel er boten av.
+
+## Lasttest
+
+```bash
+ulimit -n 10000
+cargo run --release --bin loadtest -- 1000 10
+```
+
+Resultat på en MacBook Air (klienter og server i samme prosess):
+
+| Klienter | Leveringer | Leveringer/s | Median | p99 |
+|---|---|---|---|---|
+| 300 | 897 000 | 223 000 | 3,4 ms | 9,4 ms |
+| 500 | 2 495 000 | 615 000 | 13 ms | 21 ms |
+| 1000 | 9 990 000 | 638 000 | 14 ms | 68 ms |
+
+To optimaliseringer gjorde dette mulig. Uten dem stoppet det ved rundt 220 000 leveringer i sekundet, og ventetiden gikk opp i flere sekunder:
+1. Hver klient husker selv hvilket rom den er i. Da slipper serveren å ta en global lås for hver hendelse og hver mottaker.
+2. Hendelser som allerede venter, skrives samlet i én systemkall i stedet for ett per melding.
 
 ## Test
 
@@ -83,17 +141,22 @@ cargo test
 
 ## Arkitektur
 
-- `src/lib.rs`: `Hub` er midtpunktet, med en `tokio::sync::broadcast`-kanal og en tabell over profiler (navn og farge). Hver tilkobling får en `Client` som tolker kommandoer, sender meldinger og fjerner seg selv fra chatten når den droppes.
-- `src/session.rs`: én chat-økt, generisk over tokios `AsyncRead`/`AsyncWrite`, så samme kode brukes for TCP og QUIC. Økten starter i ren tekst (for `nc`, med fargede navn). Terminalklienten sender `/tui` og får da en enkel, tabulatordelt protokoll.
-- `src/tcp.rs` og `src/quic.rs`: transportene. Begge starter én `tokio::spawn`-oppgave per tilkobling og gir lese- og skrivehalvdelen videre til `session`.
-- `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden og tolker protokollen, `ui.rs` tegner skjermen, og `main.rs` kobler til (TCP, ellers QUIC) og kjører hendelsesløkka (nettverk i en tokio-oppgave, tastatur i en egen tråd).
+- `src/hub.rs`: `Hub` er midtpunktet. All tilstand (brukere, rom, historikk, spill, tegnebrett) ligger bak én `Mutex`, og alle hendelser går gjennom én `tokio::sync::broadcast`-kanal merket med mål (alle, et rom eller én bruker). Hver tilkobling får en `Client` som tolker kommandoer og plukker ut hendelsene som gjelder den.
+- `src/protocol.rs`: `Event`, serialisert som JSON med serde (`{"t":"chat",...}`).
+- `src/session.rs`: én økt, generisk over `AsyncRead`/`AsyncWrite`, så samme kode brukes for TCP og QUIC. Tre moduser: ren tekst for `nc` (ANSI-farger, spillbrett og bilder), JSON for terminalklienten og den gamle tabulatorprotokollen. Spamgrense og samlet skriving.
+- `src/history.rs`: historikk på disk som JSON-linjer, komprimert ved oppstart.
+- `src/games.rs`, `src/e2e.rs`, `src/bot.rs`: spill, kryptering og Claude-boten.
+- `src/tcp.rs` og `src/quic.rs`: transportene (QUIC med quinn og rustls/ring).
+- `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden, `ui.rs` tegner, `markup.rs` tar seg av markdown, emoji og linjebryting, `theme.rs` har temaene, og `main.rs` kobler til og kjører hendelsesløkka (nettverk, tastatur og mus, animasjonstikk).
+- `src/bin/loadtest.rs`: lasttesten.
 
 ## Veikart
 
-- [x] TCP-chat med ett felles rom
-- [x] Terminalklient med ratatui og logo
-- [x] Brukernavn, profilfarger og brukerliste
+- [x] TCP-chat, terminalklient med logo, navn og farger
 - [x] QUIC over UDP ved siden av TCP
-- [ ] Flere rom (`/join`, `/rom`)
-- [ ] Meldingshistorikk (`sqlx` + SQLite), innlogging (`argon2`), rate limiting, graceful shutdown, Docker
-- [ ] Lasttest med 10 000+ klienter
+- [x] Rom, historikk på disk, private og krypterte meldinger
+- [x] Spill, tegnebrett, bilder, temaer og animert oppstart
+- [x] Claude-bot
+- [x] Spamgrense og lasttest med 1000 klienter
+- [ ] SSH-tilgang (`ssh chat.example.no`) uten nedlasting
+- [ ] Innlogging med passord (`argon2`), graceful shutdown, Docker
