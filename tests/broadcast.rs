@@ -7,7 +7,7 @@ use tokio::time::timeout;
 async fn start_server() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(rust_chat::run(listener));
+    tokio::spawn(rust_chat::tcp::run(listener, rust_chat::Hub::new()));
     addr
 }
 
