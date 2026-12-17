@@ -39,6 +39,7 @@ Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med en skrivebordsa
 - Gammel modus: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
 
 ## Status
+v0.4.1 (2026-12-17): appen henger ikke lenger på «Kobler til …» ved feil innlogging, henter profilkort først etter innlogging, og viser en stripe når serveren er eldre enn v0.4.0 (svarer «Ukjent kommando /kort»).
 v0.4.0 (2026-12-17): skrivebordsapp i egui (Discord-lignende, ~0,4 % CPU i ro), venner (forespørsler, pålogget-status), egne profilkort (banner, effekt, aksent, avatar, status, bio), nettklienten fjernet, `net`/`config` flyttet til lib, Mac-app med ikon (`~/Applications/Rust Chat.app`). Neste: uleste per rom, bilder/spill/tegnebrett i appen, signering.
 v0.3.3 (2026-12-17): versjonsnummeret vises i klienten (intro + bunnlinje). v0.3.2: faste brukere (/registrer, /logginn) med argon2id-hash og automatisk innlogging, lagrede DM-er (/dm) med uleste og offline-levering, Windows-nedlastingsguide. Tidligere (v0.3.1): rom, historikk, /msg, /emsg, /me, skriver-indikator, nevninger med pip, temaer, animert intro, markdown, emoji, rulling, Tab, terninger, tre på rad, bilder, tegnebrett, Claude-bot, kommandomeny, spamgrense, lasttest (1000 klienter, 638k leveringer/s). Neste: signering/Microsoft Store (usignert exe blokkeres av Smart App Control), graceful shutdown.
 

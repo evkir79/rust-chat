@@ -60,6 +60,8 @@ pub struct ChatApp {
     /// Linje som sendes når tilkoblingen er oppe (`/token`, `/logginn` …).
     pending_auth: Option<String>,
     waiting_login: bool,
+    /// Serveren er eldre enn v0.4.0 og har ikke venner og profilkort.
+    old_server: bool,
     /// Koble til igjen automatisk hvis forbindelsen faller.
     reconnect: bool,
     last_attempt: f64,
@@ -102,6 +104,7 @@ impl ChatApp {
             notice: None,
             pending_auth: None,
             waiting_login: false,
+            old_server: false,
             reconnect: false,
             last_attempt: 0.0,
             auth: Auth::Login,
@@ -148,6 +151,7 @@ impl ChatApp {
         while let Ok(msg) = self.net.rx.try_recv() {
             match msg {
                 NetMsg::Connected(label) => {
+                    self.old_server = false;
                     self.connected = true;
                     self.connecting = false;
                     self.label = label;
@@ -180,6 +184,13 @@ impl ChatApp {
                     }
                 }
                 NetMsg::Event(ev) => {
+                    // En eldre server kjenner ikke `/kort`: slutt å spørre og si fra.
+                    if let rust_chat::Event::System { text, .. } = &ev
+                        && text.starts_with("Ukjent kommando /kort")
+                    {
+                        self.old_server = true;
+                        continue;
+                    }
                     let is_system = matches!(ev, rust_chat::Event::System { .. });
                     let effect = self.chat.on_event(ev, now);
                     notify |= effect.notify;
@@ -196,20 +207,30 @@ impl ChatApp {
                             None => {}
                         }
                     }
-                    if self.chat.logged_in.is_some() && self.waiting_login {
+                    if self.chat.logged_in.is_some() && self.screen == Screen::Login {
                         self.waiting_login = false;
                         self.screen = Screen::Main;
                         self.reconnect = true;
                         self.password.clear();
+                        self.notice = None;
+                        // Feilmeldinger fra innloggingsforsøkene hører ikke hjemme i chatten.
+                        self.chat
+                            .messages
+                            .retain(|m| m.kind != crate::state::Kind::System);
                     } else if self.waiting_login && is_system {
-                        // Feil passord, opptatt navn osv. vises på innloggingssiden.
+                        // Feil passord, opptatt navn osv.: vis feilen og slipp knappen,
+                        // så man kan prøve igjen.
                         self.notice = self.chat.last_system.clone();
+                        self.waiting_login = false;
                     }
                 }
             }
         }
-        if let Some(cmd) = self.chat.missing_cards()
-            && self.connected
+        // Profilkort hentes først når vi er inne i chatten, og aldri fra en eldre server.
+        if self.connected
+            && self.screen == Screen::Main
+            && !self.old_server
+            && let Some(cmd) = self.chat.missing_cards()
         {
             self.net.send(cmd);
         }
@@ -396,6 +417,27 @@ impl ChatApp {
     // ── Hovedvinduet ───────────────────────────────────────────────
 
     fn main_ui(&mut self, ui: &mut egui::Ui) {
+        if self.old_server {
+            egui::Panel::top("old-server")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::ACCENT_DARK)
+                        .inner_margin(Margin::symmetric(16, 7)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("⚠").color(Color32::WHITE));
+                        ui.label(
+                            RichText::new(
+                                "Serveren kjører en eldre versjon. Venner og profilkort virker \
+                                 først når den startes på nytt (Start chat-server.command).",
+                            )
+                            .color(Color32::WHITE),
+                        );
+                    });
+                });
+        }
         self.rail(ui);
         self.sidebar(ui);
         match self.chat.view.clone() {
