@@ -1,11 +1,14 @@
 [package]
 name = "rust-chat"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 default-run = "rust-chat"
 
 [dependencies]
 anyhow = "1.0.105"
 chrono = "0.4.46"
+quinn = "0.11.12"
 ratatui = "0.30.2"
+rcgen = "0.14.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.2", features = ["full"] }

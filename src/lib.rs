@@ -4,6 +4,8 @@
 //! den samme [`Hub`]-en og deler ett felles rom. Hver klient har en
 //! [`Profile`] (navn og farge) som kan endres med `/nick` og `/farge`.
 
+pub mod quic;
+mod session;
 pub mod tcp;
 
 use std::collections::BTreeMap;

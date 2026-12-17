@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
-use rust_chat::{Hub, LOGO, tcp};
+use rust_chat::{Hub, LOGO, quic, tcp};
 use tokio::net::TcpListener;
 
 /// Skriver logoen med fylte blokker i oransje og skyggen i mørkere oransje.
@@ -54,7 +54,15 @@ fn print_connect_hints(bound: SocketAddr) {
 async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("CHAT_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(&addr).await?;
+    let bound = listener.local_addr()?;
+    // QUIC lytter på samme portnummer, men over UDP (TCP og UDP har hver sine porter).
+    let endpoint = quic::server_endpoint(bound)?;
+
     print_logo();
-    print_connect_hints(listener.local_addr()?);
-    tcp::run(listener, Hub::new()).await
+    print_connect_hints(bound);
+    println!("Lytter på både TCP og UDP (QUIC) port {}.", bound.port());
+
+    let hub = Hub::new();
+    tokio::try_join!(tcp::run(listener, hub.clone()), quic::run(endpoint, hub))?;
+    Ok(())
 }
