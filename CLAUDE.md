@@ -1,27 +1,28 @@
 # rust-chat – notater for Claude
 
-Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient. Eieren lærer Rust, så forklar nye konsepter kort når de dukker opp, og svar på norsk. Kun terminal: eieren vil ikke ha nettleserstøtte.
+Læringsprosjekt og CV-prosjekt: asynkron chat-server i Rust med terminalklient. Eieren lærer Rust, så forklar nye konsepter kort når de dukker opp, og svar på norsk. Kun terminal: eieren vil ikke ha nettleserstøtte. Visuell stil: «ANSI Shadow»-blokkbokstaver, oransje aksent, runde rammer.
 
 ## Kommandoer
 - Sjekk: `cargo check` (raskest), `cargo clippy --all-targets -- -D warnings`
-- Test: `cargo test`
+- Test: `cargo test` (skjermtestene printer skjermen med `-- --nocapture`)
 - Kjør server: `cargo run`; klient: `cargo run --bin client` (eller `nc localhost 8080`)
 - Rust ligger i `/opt/homebrew/opt/rustup/bin` (Homebrew rustup)
 - CI (GitHub Actions) kjører `cargo fmt --check`, clippy og testene
 
 ## Struktur
-- `src/lib.rs`: `Hub` (broadcast-kanal + id-teller) og `Client` (`send`, `recv` som hopper over egne meldinger)
-- `src/tcp.rs`: `run(listener, hub)` accept-loop og `handle_client` (`select!` over socket og `client.recv()`)
-- `src/main.rs`: leser `CHAT_ADDR` (standard `127.0.0.1:8080`) og kaller `tcp::run`
-- `src/bin/client.rs`: ratatui-klient. `App` (tilstand), `draw` (UI), `run` (hendelsesløkke: nettverk i tokio-oppgave, tastatur i egen tråd, begge via mpsc). Har en test som tegner til `TestBackend`
-- `tests/broadcast.rs`: integrasjonstest over TCP
+- `src/lib.rs`: `Hub` (broadcast av `Envelope{from_id, Event}`, `users: Mutex<BTreeMap<id, Profile>>`), `Client` (`input` tolker `/nick` `/farge` `/liste` `/hjelp` og returnerer privat svar; `recv` hopper over egne hendelser; `Drop` melder avgang). `COLORS`, `LOGO`, `validate_name`
+- `src/tcp.rs`: `run` + `handle_client`; modus `Plain` (nc, ANSI-farger) eller `Tui` etter `/tui`; `format(mode, event)`
+- `src/main.rs`: skriver logoen, leser `CHAT_ADDR` (standard `127.0.0.1:8080`)
+- `src/bin/client/`: `main.rs` (hendelsesløkke + skjermtester med `TestBackend`), `app.rs` (`App`, `on_server_line`), `ui.rs` (`draw`: logo, logg, sidepanel, input, footer)
+- `tests/broadcast.rs`: integrasjonstester over TCP med hjelpere `connect`, `expect_line`
 
-## Protokoll (foreløpig ren tekst)
-- Server → klient: `Velkommen! Du er <addr>`, ellers `<addr>: <tekst>` eller `[mistet N meldinger]`
-- Klient → server: én linje per melding
+## Protokoll (TUI-modus, tabulatordelt)
+- Klient → server: første linje `/tui`, deretter én melding/kommando per linje
+- Server → klient: `ME\tnavn\tfarge`, `MSG\tnavn\tfarge\ttekst`, `SYS\ttekst`, `USERS\tnavn:farge\t…`
+- Navn: 1–16 tegn, bokstaver/tall/`-`/`_` (så de aldri inneholder tab eller `:`)
 
 ## Status
-Steg 1 og terminalklienten er ferdige. Neste: steg 2 (brukernavn og rom). Veikartet står i README.md.
+Ferdig: TCP-chat, terminalklient, logo, `/nick`, `/farge`, brukerliste. Neste: flere rom. Veikart i README.md.
 
 ## Tokensparing
 - Ikke les `target/` eller `Cargo.lock`.

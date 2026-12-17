@@ -1,18 +1,25 @@
 # rust-chat
 
-En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen terminalklient laget med [ratatui](https://ratatui.rs). Mange klienter kan koble seg til samtidig, og meldinger sendes til alle i sanntid.
+En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen terminalklient laget med [ratatui](https://ratatui.rs). Mange klienter kan koble seg til samtidig, velge navn og farge, og se hvem som er pålogget.
 
 ```
- ▲ rust-chat                     ● tilkoblet 127.0.0.1:8080
-╭ meldinger ───────────────────────────────────────────────╮
-│ 18:34 • Du er koblet til som 127.0.0.1:5000              │
-│ 18:34 127.0.0.1:6000  hei!                               │
-│ 18:34 du  heisann                                        │
-╰──────────────────────────────────────────────────────────╯
-╭ ✎ melding ───────────────────────────────────────────────╮
-│ skriver…                                                 │
-╰──────────────────────────────────────────────────────────╯
- Enter send   Esc avslutt
+     ██████╗ ██╗   ██╗███████╗████████╗     ██████╗██╗  ██╗ █████╗ ████████╗
+     ██╔══██╗██║   ██║██╔════╝╚══██╔══╝    ██╔════╝██║  ██║██╔══██╗╚══██╔══╝
+     ██████╔╝██║   ██║███████╗   ██║       ██║     ███████║███████║   ██║
+     ██╔══██╗██║   ██║╚════██║   ██║       ██║     ██╔══██║██╔══██║   ██║
+     ██║  ██║╚██████╔╝███████║   ██║       ╚██████╗██║  ██║██║  ██║   ██║
+     ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝        ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝
+
+╭ meldinger ───────────────────────────────────────────╮╭ pålogget (3) ────────╮
+│ 18:46 • kari kom inn                                 ││ ● even (deg)         │
+│ 18:46   kari  hei alle sammen!                       ││ ● kari               │
+│ 18:46 ▸ even  heisann kari                           ││ ● ola                │
+│ 18:46   ola  kult design                             ││                      │
+╰──────────────────────────────────────────────────────╯╰──────────────────────╯
+╭ ✎ even ──────────────────────────────────────────────────────────────────────╮
+│ skriver…                                                                     │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ Enter send  /nick navn  /farge farge  /hjelp  Esc avslutt     ● 127.0.0.1:8080
 ```
 
 ## Kjør
@@ -31,6 +38,15 @@ cargo run --bin client
 
 Du kan også koble til med `nc localhost 8080`. Adressen endres med `CHAT_ADDR`, for eksempel `CHAT_ADDR=0.0.0.0:9000 cargo run`.
 
+## Kommandoer
+
+| Kommando | Hva den gjør |
+|---|---|
+| `/nick <navn>` | Bytter brukernavn (1–16 tegn, unikt) |
+| `/farge <farge>` | Bytter profilfarge: rød, oransje, gul, grønn, cyan, blå, lilla, rosa |
+| `/liste` | Viser hvem som er pålogget |
+| `/hjelp` | Viser kommandoene |
+
 ## Test
 
 ```bash
@@ -39,15 +55,15 @@ cargo test
 
 ## Arkitektur
 
-- `Hub` (i `src/lib.rs`) er midtpunktet: en `tokio::sync::broadcast`-kanal som alle klienter deler. Hver klient får en `Client` med egen id, slik at den ikke får sine egne meldinger tilbake.
-- `src/tcp.rs`: én `tokio::spawn`-oppgave per tilkobling, som bruker `tokio::select!` til å lese fra socketen og fra kanalen samtidig.
-- `src/bin/client.rs`: terminalklienten. Nettverket leses i en tokio-oppgave og tastaturet i en egen tråd; begge sender hendelser til én kanal som UI-løkka tegner fra.
+- `src/lib.rs`: `Hub` er midtpunktet, med en `tokio::sync::broadcast`-kanal og en tabell over profiler (navn og farge). Hver tilkobling får en `Client` som tolker kommandoer, sender meldinger og fjerner seg selv fra chatten når den droppes.
+- `src/tcp.rs`: én `tokio::spawn`-oppgave per tilkobling. Tilkoblingen starter i ren tekst (for `nc`, med fargede navn). Terminalklienten sender `/tui` og får da en enkel, tabulatordelt protokoll.
+- `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden og tolker protokollen, `ui.rs` tegner skjermen, og `main.rs` kjører hendelsesløkka (nettverk i en tokio-oppgave, tastatur i en egen tråd).
 
 ## Veikart
 
-- [x] **Steg 1:** TCP-chat med ett felles rom
-- [x] **Terminalklient** med ratatui
-- [ ] **Steg 2:** brukernavn og rom (`/nick`, `/join`, `/list`)
-- [ ] **Steg 3:** JSON-protokoll med `serde`, brukerliste i klienten
-- [ ] **Steg 4:** meldingshistorikk (`sqlx` + SQLite), innlogging (`argon2`), rate limiting, graceful shutdown, Docker
-- [ ] **Steg 5:** lasttest med 10 000+ klienter, skalering med Redis pub/sub
+- [x] TCP-chat med ett felles rom
+- [x] Terminalklient med ratatui og logo
+- [x] Brukernavn, profilfarger og brukerliste
+- [ ] Flere rom (`/join`, `/rom`)
+- [ ] Meldingshistorikk (`sqlx` + SQLite), innlogging (`argon2`), rate limiting, graceful shutdown, Docker
+- [ ] Lasttest med 10 000+ klienter
