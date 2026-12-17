@@ -18,12 +18,6 @@ pub const TYPING_SHOWN: Duration = Duration::from_secs(4);
 pub const INTRO: Duration = Duration::from_millis(1800);
 const MAX_ENTRIES: usize = 500;
 
-/// Kommandoene Tab kan fullføre.
-pub const COMMANDS: [&str; 20] = [
-    "/nick", "/farge", "/join", "/rom", "/liste", "/msg", "/me", "/roll", "/flip", "/8ball",
-    "/ttt", "/tegn", "/tøm", "/bilde", "/tema", "/hjelp", "/emsg", "/avslutt", "/hvem", "/mynt",
-];
-
 /// Én ting i chatloggen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
@@ -88,6 +82,10 @@ pub struct App {
     /// Nevninger og privatmeldinger siden du sist skrev noe.
     pub unseen: usize,
     tab: Option<TabState>,
+    /// Valgt linje i kommandomenyen.
+    pub menu_index: usize,
+    /// Menyen er lukket med Esc og vises ikke før du skriver igjen.
+    pub menu_closed: bool,
     pub last_typing_sent: Option<Instant>,
     /// Nøkkelparet for ende-til-ende-krypterte private meldinger.
     pub identity: Identity,
@@ -164,6 +162,8 @@ impl App {
             max_scroll: std::cell::Cell::new(0),
             unseen: 0,
             tab: None,
+            menu_index: 0,
+            menu_closed: false,
             last_typing_sent: None,
             identity: Identity::new(),
             keys: HashMap::new(),
@@ -375,13 +375,43 @@ impl App {
         text
     }
 
+    /// Kommandoene som vises i menyen akkurat nå.
+    pub fn menu(&self) -> Vec<&'static crate::commands::Cmd> {
+        if self.menu_closed {
+            return Vec::new();
+        }
+        crate::commands::matching(&self.input)
+    }
+
+    pub fn menu_step(&mut self, down: bool) {
+        let n = self.menu().len();
+        if n > 0 {
+            self.menu_index = if down {
+                (self.menu_index + 1) % n
+            } else {
+                (self.menu_index + n - 1) % n
+            };
+        }
+    }
+
+    /// Den valgte kommandoen i menyen, hvis menyen er åpen.
+    pub fn menu_choice(&self) -> Option<&'static crate::commands::Cmd> {
+        let menu = self.menu();
+        menu.get(self.menu_index.min(menu.len().saturating_sub(1)))
+            .copied()
+    }
+
     pub fn type_char(&mut self, c: char) {
         self.tab = None;
+        self.menu_index = 0;
+        self.menu_closed = false;
         self.input.push(c);
     }
 
     pub fn backspace(&mut self) {
         self.tab = None;
+        self.menu_index = 0;
+        self.menu_closed = false;
         self.input.pop();
     }
 
@@ -412,7 +442,10 @@ impl App {
         let (before, word) = self.input.split_at(split);
         let word_lower = word.to_lowercase();
         let candidates: Vec<String> = if before.is_empty() && word.starts_with('/') {
-            COMMANDS.iter().map(|c| format!("{c} ")).collect()
+            crate::commands::ALL
+                .iter()
+                .map(|c| format!("{} ", c.name))
+                .collect()
         } else if word.starts_with('@') {
             self.users.iter().map(|u| format!("@{} ", u.name)).collect()
         } else if word.starts_with('#') {

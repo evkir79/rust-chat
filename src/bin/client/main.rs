@@ -7,6 +7,7 @@
 //! `udp://` foran adressen for å velge selv.
 
 mod app;
+mod commands;
 mod markup;
 mod theme;
 mod ui;
@@ -305,6 +306,11 @@ async fn run_command(app: &mut App, writer: &mut Writer, text: &str) -> anyhow::
                 }
             }
         }
+        "/hjelp" | "/help" => {
+            for line in commands::help_lines() {
+                app.system(line);
+            }
+        }
         "/nøkkel" | "/key" => {
             let mine = rust_chat::e2e::fingerprint(&app.identity.public());
             app.system(format!("Ditt fingeravtrykk: {mine}"));
@@ -450,6 +456,41 @@ async fn run(
                     continue;
                 }
                 let board = app.input.is_empty() && app.my_turn();
+                // Kommandomenyen tar piltastene, Tab, Enter og Esc mens den er åpen.
+                if let Some(choice) = app.menu_choice() {
+                    let handled = match key.code {
+                        KeyCode::Up => {
+                            app.menu_step(false);
+                            true
+                        }
+                        KeyCode::Down => {
+                            app.menu_step(true);
+                            true
+                        }
+                        KeyCode::Esc => {
+                            app.menu_closed = true;
+                            true
+                        }
+                        KeyCode::Tab | KeyCode::Enter if !choice.instant() => {
+                            app.input = format!("{} ", choice.name);
+                            app.menu_closed = true;
+                            true
+                        }
+                        KeyCode::Tab => {
+                            app.input = choice.name.to_string();
+                            app.menu_closed = true;
+                            true
+                        }
+                        KeyCode::Enter => {
+                            app.input = choice.name.to_string();
+                            false // kjør kommandoen med en gang
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        continue;
+                    }
+                }
                 let half_page = (area.height / 3).max(3) as usize;
                 match key.code {
                     KeyCode::Esc if app.canvas_open => app.canvas_open = false,
@@ -621,6 +662,21 @@ mod tests {
         assert!(screen.contains("● even (deg)"));
         assert!(screen.contains("kari skriver"));
         assert!(screen.contains("✎ even"));
+    }
+
+    #[test]
+    fn slash_opens_command_menu() {
+        let mut app = demo_app();
+        app.input = "/".into();
+        app.menu_index = 1;
+        let screen = render(&app, 100, 30);
+        println!("{screen}");
+        assert!(screen.contains("kommandoer"));
+        assert!(screen.contains("/msg <navn> <tekst>   privat melding"));
+        // Filtrering: /fa gir bare /farge.
+        app.input = "/fa".into();
+        assert_eq!(app.menu().len(), 1);
+        assert!(render(&app, 100, 30).contains("/farge <farge>"));
     }
 
     #[test]

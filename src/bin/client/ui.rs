@@ -108,6 +108,58 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     draw_input(frame, a.input, app);
     draw_footer(frame, a.footer, app);
+    draw_menu(frame, a.input, app);
+}
+
+/// Kommandomenyen som spretter opp over skrivefeltet når du skriver `/`.
+fn draw_menu(frame: &mut Frame, input: Rect, app: &App) {
+    let menu = app.menu();
+    if menu.is_empty() {
+        return;
+    }
+    let t = &app.theme;
+    let max_rows = input.y.saturating_sub(2).min(10) as usize;
+    if max_rows == 0 {
+        return;
+    }
+    let selected = app.menu_index.min(menu.len() - 1);
+    // Rull lista så den valgte alltid er synlig.
+    let first = selected.saturating_sub(max_rows - 1);
+    let usage_w = menu
+        .iter()
+        .map(|c| c.usage().chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line> = menu
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(max_rows)
+        .map(|(i, c)| {
+            let (cmd_style, help_style) = if i == selected {
+                let bg = Style::new().bg(t.accent).fg(Color::Black);
+                (bg.bold(), bg)
+            } else {
+                (Style::new().fg(t.accent).bold(), Style::new().fg(t.dim))
+            };
+            Line::from(vec![
+                Span::styled(format!(" {:<usage_w$}  ", c.usage()), cmd_style),
+                Span::styled(format!("{} ", c.help), help_style),
+            ])
+        })
+        .collect();
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).max(34) as u16 + 2;
+    let height = lines.len() as u16 + 2;
+    let area = Rect {
+        x: input.x + 1,
+        y: input.y - height,
+        width: width.min(input.width.saturating_sub(2)),
+        height,
+    };
+    let block = rounded(Line::from(" kommandoer ".fg(t.accent).bold()), t.accent)
+        .title_bottom(Line::from(" ↑↓ velg · Enter/Tab · Esc lukk ".fg(t.dim)).right_aligned());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// Logoen tegnes inn kolonne for kolonne med en lysende kant, så kommer undertittelen.
@@ -557,14 +609,14 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let key = |k: &'static str| k.fg(t.accent).bold();
     let txt = |s: &'static str| s.fg(t.dim);
     let help = Line::from(vec![
-        key(" Enter"),
+        key(" /"),
+        txt(" kommandoer  "),
+        key("Enter"),
         txt(" send  "),
         key("Tab"),
         txt(" fullfør  "),
         key("PgUp/PgDn"),
         txt(" rull  "),
-        key("/hjelp"),
-        txt("  "),
         key("Esc"),
         txt(" avslutt"),
     ]);

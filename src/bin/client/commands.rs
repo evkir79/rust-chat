@@ -1,0 +1,131 @@
+//! Alle kommandoene, med forklaring. Brukes av kommandomenyen, Tab og `/hjelp`.
+
+pub struct Cmd {
+    pub name: &'static str,
+    /// Hva som skal skrives etter kommandoen, f.eks. `<navn>`. Tom hvis ingenting.
+    pub args: &'static str,
+    pub help: &'static str,
+    pub group: &'static str,
+}
+
+impl Cmd {
+    /// Kommandoer uten argumenter kjøres med en gang de velges i menyen.
+    pub fn instant(&self) -> bool {
+        self.args.is_empty()
+    }
+
+    pub fn usage(&self) -> String {
+        if self.args.is_empty() {
+            self.name.to_string()
+        } else {
+            format!("{} {}", self.name, self.args)
+        }
+    }
+}
+
+const fn cmd(
+    name: &'static str,
+    args: &'static str,
+    help: &'static str,
+    group: &'static str,
+) -> Cmd {
+    Cmd {
+        name,
+        args,
+        help,
+        group,
+    }
+}
+
+pub const GROUPS: [&str; 5] = ["Chat", "Rom", "Profil", "Moro", "Annet"];
+
+pub const ALL: [Cmd; 21] = [
+    cmd("/msg", "<navn> <tekst>", "privat melding", "Chat"),
+    cmd(
+        "/emsg",
+        "<navn> <tekst>",
+        "kryptert privat melding 🔒",
+        "Chat",
+    ),
+    cmd("/me", "<handling>", "f.eks. /me danser", "Chat"),
+    cmd(
+        "/bilde",
+        "<fil>",
+        "del et bilde (eller dra filen inn)",
+        "Chat",
+    ),
+    cmd(
+        "/join",
+        "<rom>",
+        "gå til et rom (lages hvis det ikke finnes)",
+        "Rom",
+    ),
+    cmd("/rom", "", "vis alle rom", "Rom"),
+    cmd("/liste", "", "vis hvem som er her", "Rom"),
+    cmd("/nick", "<navn>", "bytt navn", "Profil"),
+    cmd("/farge", "<farge>", "bytt farge på navnet ditt", "Profil"),
+    cmd("/tema", "<navn>", "bytt farger på hele chatten", "Profil"),
+    cmd("/roll", "[2d6]", "kast terninger", "Moro"),
+    cmd("/flip", "", "kast mynt", "Moro"),
+    cmd("/8ball", "<spørsmål>", "spør den magiske kula", "Moro"),
+    cmd("/ttt", "<navn>", "utfordre noen til tre på rad", "Moro"),
+    cmd("/tegn", "", "åpne tegnebrettet", "Moro"),
+    cmd("/tøm", "", "tøm tegnebrettet", "Moro"),
+    cmd("/nøkkel", "", "vis krypteringsnøkler", "Annet"),
+    cmd("/hjelp", "", "vis denne lista", "Annet"),
+    cmd("/avslutt", "", "lukk chatten", "Annet"),
+    cmd("/ttt", "slutt", "avslutt tre på rad", "Moro"),
+    cmd("/ttt", "<1-9>", "sett merke i en rute", "Moro"),
+];
+
+/// Kommandoene som passer til det som er skrevet, f.eks. `/n` → `/nick`, `/nøkkel`.
+/// Tom når menyen ikke skal vises.
+pub fn matching(input: &str) -> Vec<&'static Cmd> {
+    if !input.starts_with('/') || input.contains(' ') {
+        return Vec::new();
+    }
+    let typed = input.to_lowercase();
+    let mut seen = Vec::new();
+    ALL.iter()
+        .filter(|c| c.name.starts_with(&typed))
+        // Vis hver kommando bare én gang i menyen.
+        .filter(|c| {
+            let new = !seen.contains(&c.name);
+            seen.push(c.name);
+            new
+        })
+        .collect()
+}
+
+/// `/hjelp` som ryddige linjer, gruppert.
+pub fn help_lines() -> Vec<String> {
+    let width = ALL
+        .iter()
+        .map(|c| c.usage().chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    for group in GROUPS {
+        out.push(group.to_string());
+        for c in ALL.iter().filter(|c| c.group == group) {
+            out.push(format!("  {:<width$}  {}", c.usage(), c.help));
+        }
+    }
+    out.push("Skriv @claude for å spørre boten, og @navn for å nevne noen.".into());
+    out.push("Tips: skriv / for å få opp menyen, Tab fullfører navn.".into());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_filters() {
+        let names: Vec<_> = matching("/n").iter().map(|c| c.name).collect();
+        assert_eq!(names, ["/nick", "/nøkkel"]);
+        assert_eq!(matching("/").len(), 19);
+        assert!(matching("/nick even").is_empty());
+        assert!(matching("hei").is_empty());
+    }
+}

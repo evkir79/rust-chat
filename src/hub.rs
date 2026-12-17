@@ -26,10 +26,17 @@ const HISTORY_LEN: usize = 100;
 pub const MAX_TEXT_LEN: usize = 1000;
 pub const LOBBY: &str = "lobby";
 
-const HELP: &str = "Kommandoer: /nick <navn> · /farge <farge> · /join <rom> · /rom · /liste · \
-/msg <navn> <tekst> · /me <handling> · /roll [2d6] · /flip · /8ball <spørsmål> · \
-/ttt <navn> | <1-9> | slutt · /tøm · /hjelp. Skriv @claude for å spørre boten. \
-I terminalklienten også: /emsg <navn> <tekst> (kryptert) · /nøkkel · /tegn · /bilde <fil> · /tema <navn> · /avslutt";
+const HELP: [&str; 9] = [
+    "Kommandoer:",
+    "  Chat    /msg <navn> <tekst> · /me <handling> · @claude <spørsmål>",
+    "  Rom     /join <rom> · /rom · /liste",
+    "  Profil  /nick <navn> · /farge <farge>",
+    "  Moro    /roll [2d6] · /flip · /8ball <spørsmål> · /ttt <navn>",
+    "          /ttt <1-9> · /ttt slutt · /tøm",
+    "  Annet   /hjelp",
+    "Terminalklienten har mer: /emsg, /tegn, /bilde, /tema og en meny når du skriver /.",
+    "",
+];
 
 #[derive(Clone, Debug)]
 enum Target {
@@ -459,8 +466,15 @@ impl Client {
             "canvas" => vec![Event::Canvas {
                 cells: self.hub.lock().canvas_string(&self.room()),
             }],
-            "hjelp" | "help" => reply(HELP),
-            _ => reply(format!("Ukjent kommando /{name}. Skriv /hjelp.")),
+            "hjelp" | "help" => HELP
+                .iter()
+                .filter(|l| !l.is_empty())
+                .map(|l| system(*l))
+                .collect(),
+            "" => reply("Skriv /hjelp for å se kommandoene."),
+            _ => reply(format!(
+                "Ukjent kommando /{name}. Skriv /hjelp for å se kommandoene."
+            )),
         }
     }
 
