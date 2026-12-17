@@ -203,6 +203,16 @@ pub enum Event {
         name: String,
         key: String,
     },
+    /// Hvem som er med i talekanalen i rommet ditt. Sendes når noen blir med eller går.
+    Voice {
+        members: Vec<Profile>,
+    },
+    /// 20 ms lyd fra en som snakker, kodet med [`crate::voice`] og base64.
+    /// Går bare til dem som er med i talekanalen.
+    Audio {
+        from: String,
+        data: String,
+    },
 }
 
 /// Gjør `#rrggbb`, `rrggbb` eller et fargenavn fra [`crate::COLORS`] om til `#rrggbb`.

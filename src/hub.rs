@@ -22,6 +22,10 @@ use crate::protocol::{
 use crate::{COLORS, color_index, color_names, color_rgb, validate_name, validate_room};
 
 const CHANNEL_CAPACITY: usize = 1024;
+/// Lyd går i en egen kanal: henger en klient etter, mister den bare lyd, aldri chat.
+const VOICE_CAPACITY: usize = 256;
+/// Så mange lydbiter (à 20 ms) en klient kan sende per sekund. 50 er sanntid.
+const MAX_VOICE_FRAMES_PER_SEC: u32 = 75;
 /// Avsender-id for hendelser fra serveren selv. Klient-id-er starter på 1.
 pub(crate) const SERVER_ID: u64 = 0;
 const HISTORY_LEN: usize = 100;
@@ -31,7 +35,7 @@ pub const LOBBY: &str = "lobby";
 const HELP: [&str; 13] = [
     "Kommandoer:",
     "  Chat    /msg <navn> <tekst> · /me <handling> · @claude <spørsmål>",
-    "  Rom     /join <rom> · /rom · /liste",
+    "  Rom     /join <rom> · /rom · /liste · /tale [av] (talechat i appen)",
     "  Konto   /registrer <navn> <passord> · /logginn · /loggut · /dm [navn]",
     "  Venner  /venn [navn] legger til eller godtar · /uvenn <navn> fjerner",
     "  Profil  /nick <navn> · /farge <farge> · /profil [navn] · /status <tekst>",
@@ -51,6 +55,8 @@ enum Target {
     User(u64),
     /// Alle økter som er logget inn på kontoen (navn med små bokstaver).
     Account(String),
+    /// De som er med i talekanalen i rommet.
+    Voice(String),
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +73,8 @@ struct User {
     key: Option<String>,
     /// Kontoen økten er logget inn på (navn med små bokstaver).
     account: Option<String>,
+    /// Med i talekanalen i rommet sitt.
+    voice: bool,
 }
 
 struct Room {
@@ -125,6 +133,15 @@ impl State {
             }
         }
         out
+    }
+
+    /// Hvem som er med i talekanalen i rommet.
+    fn voice_in(&self, room: &str) -> Vec<Profile> {
+        self.users
+            .values()
+            .filter(|u| u.voice && u.room == room)
+            .map(|u| u.profile.clone())
+            .collect()
     }
 
     fn find_user(&self, name: &str) -> Option<u64> {
@@ -196,6 +213,7 @@ impl State {
 #[derive(Clone)]
 pub struct Hub {
     tx: broadcast::Sender<Envelope>,
+    voice_tx: broadcast::Sender<Envelope>,
     next_id: Arc<AtomicU64>,
     state: Arc<Mutex<State>>,
     store: Option<Arc<Store>>,
@@ -212,10 +230,12 @@ impl Hub {
     /// En hub uten lagring på disk.
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        let (voice_tx, _) = broadcast::channel(VOICE_CAPACITY);
         let mut state = State::default();
         state.rooms.insert(LOBBY.into(), Room::default());
         Self {
             tx,
+            voice_tx,
             next_id: Arc::new(AtomicU64::new(1)),
             state: Arc::new(Mutex::new(state)),
             store: None,
@@ -363,6 +383,12 @@ impl Hub {
         self.send(SERVER_ID, Target::Everyone, Event::Rooms { rooms });
     }
 
+    /// Sender lista over hvem som er i talekanalen til rommet.
+    fn announce_voice(&self, room: &str) {
+        let members = self.lock().voice_in(room);
+        self.to_room(SERVER_ID, room, Event::Voice { members });
+    }
+
     /// Sender vennelista på nytt til alle øktene på kontoen.
     fn push_friends(&self, account: &str) {
         let event = self.lock().friends_event(account);
@@ -392,6 +418,7 @@ impl Hub {
                 room: LOBBY.into(),
                 key: None,
                 account: None,
+                voice: false,
             },
         );
         self.to_room(id, LOBBY, system(format!("{} kom inn", profile.name)));
@@ -404,6 +431,8 @@ impl Hub {
             account: None,
             token: None,
             failed_logins: 0,
+            in_voice: false,
+            voice_window: (std::time::Instant::now(), 0),
         }
     }
 }
@@ -433,6 +462,37 @@ pub struct Client {
     /// Innloggingsnøkkelen økten brukte, så `/loggut` kan slette den.
     token: Option<String>,
     failed_logins: u32,
+    /// Kopi av om klienten er med i talekanalen, som `room`.
+    in_voice: bool,
+    /// Start på inneværende sekund og hvor mange lydbiter som er sendt i det.
+    voice_window: (std::time::Instant, u32),
+}
+
+/// Lytter på lyd fra talekanalen i ett rom. Lages med [`Client::voice_listener`]
+/// når klienten blir med, og kastes når den går.
+pub struct VoiceListener {
+    rx: broadcast::Receiver<Envelope>,
+    id: u64,
+    room: String,
+}
+
+impl VoiceListener {
+    /// Neste lydbit fra noen andre i talekanalen. Henger vi etter, hoppes
+    /// gammel lyd over: det er bedre enn forsinkelse.
+    pub async fn recv(&mut self) -> Option<Event> {
+        loop {
+            match self.rx.recv().await {
+                Ok(env) => {
+                    let ours = matches!(&env.target, Target::Voice(r) if *r == self.room);
+                    if ours && env.from_id != self.id {
+                        return Some(env.event);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
 }
 
 /// Så mange feil passord tåles per tilkobling.
@@ -484,7 +544,78 @@ impl Client {
             Event::Canvas {
                 cells: st.canvas_string(&u.room),
             },
+            Event::Voice {
+                members: st.voice_in(&u.room),
+            },
         ]
+    }
+
+    pub fn in_voice(&self) -> bool {
+        self.in_voice
+    }
+
+    /// En lytter for talekanalen i rommet klienten er i nå, hvis den er med i den.
+    pub fn voice_listener(&self) -> Option<VoiceListener> {
+        self.in_voice.then(|| VoiceListener {
+            rx: self.hub.voice_tx.subscribe(),
+            id: self.id,
+            room: self.room.clone(),
+        })
+    }
+
+    /// `/tale`: blir med i (eller forlater) talekanalen i rommet.
+    fn voice(&mut self, arg: &str) -> Vec<Event> {
+        let leave = matches!(arg, "av" | "slutt" | "forlat" | "off" | "leave");
+        if leave {
+            if !self.in_voice {
+                return reply("Du er ikke i talekanalen.");
+            }
+            self.set_voice(false);
+            return reply(format!("Du forlot talekanalen i #{}.", self.room));
+        }
+        if self.in_voice {
+            return reply(format!("Du er allerede i talekanalen i #{}.", self.room));
+        }
+        self.set_voice(true);
+        reply(format!(
+            "Du er med i talekanalen i #{}. Bruk gjerne hodetelefoner, så unngår du ekko.",
+            self.room
+        ))
+    }
+
+    fn set_voice(&mut self, on: bool) {
+        if let Some(u) = self.hub.lock().users.get_mut(&self.id) {
+            u.voice = on;
+        }
+        self.in_voice = on;
+        self.hub.announce_voice(&self.room);
+    }
+
+    /// Videresender en lydbit (`/v <base64>`) til de andre i talekanalen.
+    /// Ugyldige eller for mange biter forkastes stille: lyd skal aldri gi feilmeldinger.
+    pub fn voice_frame(&mut self, data: &str) {
+        let data = data.trim();
+        if !self.in_voice || data.is_empty() || data.len() > crate::voice::MAX_FRAME_B64 {
+            return;
+        }
+        let (start, count) = &mut self.voice_window;
+        if start.elapsed() >= std::time::Duration::from_secs(1) {
+            *start = std::time::Instant::now();
+            *count = 0;
+        }
+        *count += 1;
+        if *count > MAX_VOICE_FRAMES_PER_SEC {
+            return;
+        }
+        let from = self.profile().name;
+        let _ = self.hub.voice_tx.send(Envelope {
+            from_id: self.id,
+            target: Target::Voice(self.room.clone()),
+            event: Event::Audio {
+                from,
+                data: data.to_string(),
+            },
+        });
     }
 
     /// Behandler en linje fra brukeren: en kommando (`/…`) eller en melding.
@@ -521,6 +652,7 @@ impl Client {
             "nick" | "navn" => self.set_name(arg),
             "farge" | "color" => self.set_color(arg),
             "join" => self.join_room(arg),
+            "tale" | "voice" => self.voice(arg),
             "rom" | "rooms" if !arg.is_empty() => self.join_room(arg),
             "rom" | "rooms" => {
                 let rooms = self.hub.lock().rooms_info();
@@ -688,9 +820,14 @@ impl Client {
                 return reply(format!("Du er allerede i #{new}."));
             }
             let old = std::mem::replace(&mut me.room, new.clone());
+            // Talekanalen hører til rommet: bytter man rom, går man ut av den.
+            me.voice = false;
             (old, me.profile.name.clone())
         };
         self.room = new.clone();
+        if std::mem::take(&mut self.in_voice) {
+            self.hub.announce_voice(&old);
+        }
         self.hub
             .to_room(self.id, &old, system(format!("{name} gikk til #{new}")));
         self.hub
@@ -1378,6 +1515,7 @@ impl Client {
             Target::User(id) => *id == self.id,
             Target::Room(room) => *room == self.room,
             Target::Account(name) => self.account.as_deref() == Some(name.as_str()),
+            Target::Voice(room) => self.in_voice && *room == self.room,
         }
     }
 }
@@ -1392,6 +1530,9 @@ impl Drop for Client {
                 system(format!("{} forlot chatten", u.profile.name)),
             );
             self.hub.announce_room(&u.room);
+            if u.voice {
+                self.hub.announce_voice(&u.room);
+            }
             if let Some(acc) = u.account {
                 self.hub.presence_changed(&acc);
             }
@@ -1612,5 +1753,48 @@ mod tests {
         assert!(matches!(out[0], Event::LoggedIn { .. }));
         assert_eq!(hub.lock().accounts.conversation("even", "kari").len(), 1);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn voice_reaches_only_the_voice_channel() {
+        use std::time::Duration;
+        let hub = Hub::new();
+        let mut even = hub.join();
+        let mut kari = hub.join();
+        let mut ola = hub.join(); // i rommet, men ikke i talekanalen
+        assert!(texts(&even.input("/tale"))[0].contains("talekanalen"));
+        kari.input("/tale");
+        let mut kari_ears = kari.voice_listener().expect("Kari er med");
+        let mut even_ears = even.voice_listener().expect("Even er med");
+        assert!(
+            ola.voice_listener().is_none(),
+            "Ola kan ikke lytte uten å bli med"
+        );
+
+        let frame = crate::voice::encode_b64(&[100; crate::voice::FRAME]);
+        even.voice_frame(&frame);
+        let heard = tokio::time::timeout(Duration::from_secs(1), kari_ears.recv())
+            .await
+            .expect("Kari skal høre Even");
+        assert!(matches!(heard, Some(Event::Audio { ref from, .. }) if from.starts_with("gjest-")));
+        // Ola er ikke med, og Even hører ikke seg selv.
+        let quiet = Duration::from_millis(100);
+        assert!(tokio::time::timeout(quiet, even_ears.recv()).await.is_err());
+
+        // Ola får vite hvem som er i talekanalen.
+        let mut members = None;
+        while let Some((_, e)) = ola.try_recv() {
+            if let Event::Voice { members: m } = e {
+                members = Some(m.len());
+            }
+        }
+        assert_eq!(members, Some(2));
+
+        // Bytter Kari rom, er hun ute av talekanalen, og lyd uten kanal forkastes.
+        kari.input("/join spill");
+        assert!(!kari.in_voice());
+        ola.voice_frame(&frame);
+        assert!(texts(&ola.input("/tale av"))[0].contains("ikke"));
+        assert_eq!(hub.lock().voice_in(LOBBY).len(), 1);
     }
 }

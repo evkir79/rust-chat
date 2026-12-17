@@ -371,6 +371,8 @@ impl App {
                 w,
                 h,
             }),
+            // Talechat finnes bare i skrivebordsappen.
+            Event::Voice { .. } | Event::Audio { .. } => {}
             Event::Canvas { cells } => {
                 self.canvas = cells.bytes().map(|b| b.saturating_sub(b'0')).collect();
                 self.canvas.resize(CANVAS_W * CANVAS_H, 0);
@@ -514,11 +516,11 @@ impl App {
     }
 
     /// Kommandoene som vises i menyen akkurat nå.
-    pub fn menu(&self) -> Vec<&'static crate::commands::Cmd> {
+    pub fn menu(&self) -> Vec<&'static rust_chat::commands::Cmd> {
         if self.menu_closed {
             return Vec::new();
         }
-        crate::commands::matching(&self.input)
+        rust_chat::commands::matching(&self.input)
     }
 
     pub fn menu_step(&mut self, down: bool) {
@@ -533,7 +535,7 @@ impl App {
     }
 
     /// Den valgte kommandoen i menyen, hvis menyen er åpen.
-    pub fn menu_choice(&self) -> Option<&'static crate::commands::Cmd> {
+    pub fn menu_choice(&self) -> Option<&'static rust_chat::commands::Cmd> {
         let menu = self.menu();
         menu.get(self.menu_index.min(menu.len().saturating_sub(1)))
             .copied()
@@ -580,7 +582,7 @@ impl App {
         let (before, word) = self.input.split_at(split);
         let word_lower = word.to_lowercase();
         let candidates: Vec<String> = if before.is_empty() && word.starts_with('/') {
-            crate::commands::ALL
+            rust_chat::commands::ALL
                 .iter()
                 .map(|c| format!("{} ", c.name))
                 .collect()

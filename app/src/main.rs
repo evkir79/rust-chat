@@ -12,6 +12,7 @@ mod messages;
 mod net;
 mod state;
 mod theme;
+mod voice;
 
 fn main() -> eframe::Result {
     // `rust-chat-app --ikon fil.png [størrelse]` skriver appikonet (til Mac-pakken).

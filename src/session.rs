@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::hub::VoiceListener;
 use crate::protocol::{Event, Profile, Ttt, now};
 use crate::{Hub, color_rgb};
 
@@ -64,6 +65,14 @@ fn is_free(line: &str) -> bool {
     line.starts_with("/pixel ") || line == "/typing" || line.starts_with("/key ")
 }
 
+/// Neste lydbit, eller vent for alltid hvis klienten ikke er i talekanalen.
+async fn next_audio(voice: &mut Option<VoiceListener>) -> Option<Event> {
+    match voice {
+        Some(listener) => listener.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Kjører en økt til klienten kobler fra.
 ///
 /// Generisk over lese- og skrivehalvdelen: alt som implementerer tokios
@@ -78,6 +87,8 @@ where
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut limiter = Limiter::new();
+    // Lyd fra talekanalen, bare mens klienten er med i den.
+    let mut voice: Option<VoiceListener> = None;
 
     let welcome = format!(
         "Velkommen! Du er {} i #{}. Skriv /hjelp for kommandoer.",
@@ -92,6 +103,11 @@ where
                 let Some(text) = read? else { return Ok(()) }; // klienten lukket
                 let text = text.trim();
                 match text {
+                    // Lydbiter kommer 50 ganger i sekundet: utenom spamgrensen og svarene.
+                    _ if text.starts_with("/v ") => {
+                        client.voice_frame(&text[3..]);
+                        Vec::new()
+                    }
                     "/json" => {
                         mode = Mode::Json;
                         client.room_snapshot().iter().flat_map(|e| format(mode, e)).collect()
@@ -123,10 +139,20 @@ where
                         if mode == Mode::Legacy && client.profile() != before {
                             events.push(Event::Me { profile: client.profile(), room: client.room() });
                         }
+                        // Ble med i, forlot eller byttet rom: lytt på riktig talekanal.
+                        match (client.in_voice(), &voice) {
+                            (true, None) => voice = client.voice_listener(),
+                            (false, Some(_)) => voice = None,
+                            _ => {}
+                        }
                         events.iter().flat_map(|e| format(mode, e)).collect()
                     }
                 }
             }
+            audio = next_audio(&mut voice) => match audio {
+                Some(event) if mode == Mode::Json => format(mode, &event),
+                _ => Vec::new(),
+            },
             event = client.recv() => {
                 let Some(first) = event else { return Ok(()) };
                 // Ta med alt som allerede venter, så det blir én skriving i stedet for mange.

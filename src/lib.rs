@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod bot;
+pub mod commands;
 pub mod config;
 pub mod e2e;
 pub mod games;
@@ -16,6 +17,7 @@ pub mod protocol;
 pub mod quic;
 mod session;
 pub mod tcp;
+pub mod voice;
 
 pub use hub::{Client, Hub};
 

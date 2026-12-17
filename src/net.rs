@@ -97,7 +97,18 @@ pub async fn connect(input: &str) -> anyhow::Result<Link> {
     }
 }
 
-pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
+/// Den offentlige serveren som nedlastede klienter kobler til automatisk, så de
+/// slipper å skrive inn noe. Kan byttes ved bygging: `RUST_CHAT_SERVER=… cargo build`.
+pub const PUBLIC_SERVER: &str = match option_env!("RUST_CHAT_SERVER") {
+    Some(addr) => addr,
+    None => "udp://psychic-enlarge.tun.ply.gg:25393",
+};
+
+/// En server på samme maskin (`cargo run`).
+pub const LOCAL_SERVER: &str = "127.0.0.1:8080";
+
+/// Serveren klientene bruker når ingen annen er valgt.
+pub const DEFAULT_ADDR: &str = PUBLIC_SERVER;
 pub const DEFAULT_PORT: u16 = 8080;
 
 /// Legger til standardporten hvis brukeren bare skrev en IP-adresse.

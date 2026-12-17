@@ -12,15 +12,16 @@ use eframe::egui::{
     self, Align, Color32, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Rect, RichText,
     Sense, Stroke, TextureHandle, UiBuilder, pos2, vec2,
 };
-use rust_chat::config;
-use rust_chat::net::{DEFAULT_ADDR, with_port};
+use rust_chat::net::{DEFAULT_ADDR, LOCAL_SERVER, PUBLIC_SERVER, with_port};
 use rust_chat::protocol::{BANNERS, Card, EFFECTS};
+use rust_chat::{commands, config};
 
 use crate::card::{self, CardInfo};
 use crate::messages;
 use crate::net::{Net, NetMsg};
 use crate::state::{Chat, Kind, View, lower};
 use crate::theme::{self, mono, p};
+use crate::voice::Voice;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Screen {
@@ -49,6 +50,27 @@ struct Editor {
     original: Card,
     original_color: String,
 }
+
+/// Et forslag over inndatafeltet.
+struct Suggestion {
+    /// Hele teksten feltet får når forslaget velges.
+    insert: String,
+    label: String,
+    hint: String,
+    /// Kjøres med en gang når det velges med Enter.
+    run: bool,
+}
+
+/// Kommandoer som bare finnes i appen.
+const APP_COMMANDS: [(&str, &str, &str); 3] = [
+    ("/crt", "", "slå skannlinjene av eller på"),
+    (
+        "/demp",
+        "",
+        "demp eller slå på mikrofonen i talechatten (Ctrl+M)",
+    ),
+    ("/fosfor", "<farge>", "bytt fosforfarge (rav, grønn, is)"),
+];
 
 /// Kommandopaletten (Ctrl+K).
 #[derive(Default)]
@@ -79,11 +101,18 @@ enum Action {
 
 pub struct ChatApp {
     net: Net,
+    voice: Voice,
+    /// Venter på at lydkortet starter før vi sier fra til serveren.
+    voice_starting: bool,
+    /// Når vi ble med i talekanalen (sekunder).
+    voice_joined: Option<f64>,
     chat: Chat,
     screen: Screen,
     server: String,
     connected: bool,
     connecting: bool,
+    /// Serveren den åpne (eller pågående) tilkoblingen går til.
+    connected_to: String,
     label: String,
     /// Feil eller info på innloggingssiden.
     notice: Option<String>,
@@ -108,6 +137,13 @@ pub struct ChatApp {
     show_card: Option<String>,
     editor: Option<Editor>,
     palette: Option<Palette>,
+    /// Valgt linje i forslagslista over inndatafeltet.
+    suggest_sel: usize,
+    /// Forslagslista er lukket med Esc for akkurat denne teksten.
+    suggest_closed: Option<String>,
+    /// Det du har sendt, for pil opp/ned.
+    history: Vec<String>,
+    history_pos: Option<usize>,
     friends_tab: FriendsTab,
     add_friend: String,
     focus_input: bool,
@@ -124,10 +160,15 @@ impl ChatApp {
         theme::set_crt(config::setting("crt").as_deref() != Some("av"));
         theme::fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
-        let net = Net::start(cc.egui_ctx.clone());
+        let voice = Voice::new();
+        let net = Net::start(cc.egui_ctx.clone(), voice.clone());
+        voice.set_net(net.sender());
         let server = config::last_server().unwrap_or_else(|| DEFAULT_ADDR.to_string());
         let mut app = Self {
             net,
+            voice,
+            voice_starting: false,
+            voice_joined: None,
             chat: Chat {
                 identity: Some(config::identity()),
                 ..Default::default()
@@ -136,6 +177,7 @@ impl ChatApp {
             server,
             connected: false,
             connecting: false,
+            connected_to: String::new(),
             label: String::new(),
             notice: None,
             pending_auth: None,
@@ -153,6 +195,10 @@ impl ChatApp {
             show_card: None,
             editor: None,
             palette: None,
+            suggest_sel: 0,
+            suggest_closed: None,
+            history: Vec::new(),
+            history_pos: None,
             friends_tab: FriendsTab::Online,
             add_friend: String::new(),
             focus_input: true,
@@ -165,6 +211,8 @@ impl ChatApp {
             }),
         };
         // Husker vi en innlogging for serveren, går vi rett inn.
+        // Husker vi en innlogging for serveren, går vi rett inn. Ellers kobler vi
+        // ikke til før man logger inn: serveren viser hver tilkobling som en gjest.
         if let Some(token) = config::token(&app.server) {
             app.pending_auth = Some(format!("/token {token}"));
             app.screen = Screen::Main;
@@ -176,6 +224,7 @@ impl ChatApp {
 
     fn start_connect(&mut self) {
         self.server = with_port(&self.server);
+        self.connected_to = self.server.clone();
         self.connecting = true;
         self.notice = None;
         self.net.connect(&self.server);
@@ -201,6 +250,10 @@ impl ChatApp {
                     }
                 }
                 NetMsg::Disconnected(reason) => {
+                    if self.voice.is_active() {
+                        self.voice.stop();
+                    }
+                    self.voice_joined = None;
                     self.connected = false;
                     self.connecting = false;
                     self.last_attempt = now;
@@ -231,6 +284,9 @@ impl ChatApp {
                     let is_system = matches!(ev, rust_chat::Event::System { .. });
                     let effect = self.chat.on_event(ev, now);
                     notify |= effect.notify;
+                    for line in effect.send {
+                        self.net.send(line);
+                    }
                     if let Some(token) = effect.token {
                         config::set_token(&self.server, token.as_deref());
                         if token.is_none() && self.chat.logged_in.is_none() {
@@ -256,6 +312,7 @@ impl ChatApp {
                 }
             }
         }
+        self.poll_voice(ctx, now);
         // Profilkort hentes først når vi er inne i chatten, og aldri fra en eldre server.
         if self.connected
             && self.screen == Screen::Main
@@ -281,19 +338,169 @@ impl ChatApp {
         }
     }
 
-    fn send_input(&mut self) {
+    fn send_input(&mut self, ctx: &egui::Context) {
         let text = self.input.trim().to_string();
         self.input.clear();
         self.focus_input = true;
+        self.history_pos = None;
         if text.is_empty() {
             return;
         }
-        match (&self.chat.view, text.starts_with('/')) {
-            (View::Dm(peer), false) => {
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+        }
+        let text = commands::emojify(&text);
+        if text.starts_with('/') {
+            self.run_command(ctx, &text);
+            return;
+        }
+        match &self.chat.view {
+            View::Dm(peer) => {
                 let name = self.display_name(peer);
                 self.net.send(format!("/msg {name} {text}"));
             }
             _ => self.net.send(text),
+        }
+    }
+
+    /// Kommandoer appen tar seg av selv. Resten går til serveren.
+    fn run_command(&mut self, ctx: &egui::Context, text: &str) {
+        let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
+        let arg = arg.trim();
+        match cmd.to_lowercase().as_str() {
+            "/avslutt" | "/quit" | "/exit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "/hjelp" | "/help" => {
+                for line in commands::help_lines() {
+                    self.chat.system(line);
+                }
+                self.chat.system("I appen: Ctrl+K hopper hvor som helst, og du kan dra bilder inn i vinduet.");
+            }
+            "/tema" | "/theme" | "/fosfor" => {
+                let names: Vec<&str> = theme::PALETTES.iter().map(|p| p.name).collect();
+                match names.iter().find(|n| n.eq_ignore_ascii_case(arg)) {
+                    Some(name) => {
+                        self.set_phosphor(ctx, name);
+                        self.chat.system(format!("Tema: {name}"));
+                    }
+                    None => self.chat.system(format!("Velg et tema: /tema <{}>", names.join(", "))),
+                }
+            }
+            "/tale" | "/voice" => match arg {
+                "av" | "slutt" | "forlat" | "off" | "leave" => self.leave_voice(),
+                _ => self.join_voice(),
+            },
+            "/demp" | "/mute" => {
+                self.toggle_mute();
+                let state = if self.voice.is_muted() { "dempet" } else { "på" };
+                self.chat.system(format!("Mikrofonen er {state}."));
+            }
+            "/crt" => {
+                self.toggle_crt();
+                let state = if theme::crt() { "på" } else { "av" };
+                self.chat.system(format!("CRT-effekten er {state}."));
+            }
+            "/tegn" | "/draw" => self.chat.system(
+                "Tegnebrettet finnes foreløpig bare i terminalklienten (Åpne chat i terminalen.command).",
+            ),
+            "/bilde" | "/image" if arg.is_empty() => {
+                self.chat.system("Skriv /bilde <fil>, eller dra en bildefil inn i vinduet.");
+            }
+            "/bilde" | "/image" => self.send_image(arg),
+            "/emsg" => {
+                let Some((to, msg)) = arg.split_once(' ') else {
+                    self.chat.system("Skriv /emsg <navn> <melding> for en ende-til-ende-kryptert melding.");
+                    return;
+                };
+                let to = to.trim_start_matches('@');
+                match self.chat.seal(to, msg.trim()) {
+                    Some(line) => self.net.send(line),
+                    // Hent nøkkelen først; meldingen sendes når den kommer.
+                    None => self.net.send(format!("/pubkey {to}")),
+                }
+            }
+            "/nøkkel" | "/key" => {
+                if let Some(id) = &self.chat.identity {
+                    let mine = rust_chat::e2e::fingerprint(&id.public());
+                    self.chat.system(format!("Ditt fingeravtrykk: {mine}"));
+                }
+                let peers: Vec<String> = self
+                    .chat
+                    .keys
+                    .values()
+                    .map(|(n, k)| format!("{n}: {}", rust_chat::e2e::fingerprint(k)))
+                    .collect();
+                for p in peers {
+                    self.chat.system(p);
+                }
+                self.chat.system("Sammenlign fingeravtrykkene et annet sted for å vite at ingen lytter.");
+            }
+            "/dm" if arg.is_empty() => {
+                let list = self.chat.dm_list();
+                if list.is_empty() {
+                    self.chat.system("Ingen samtaler ennå. Start en med /dm <navn>.");
+                }
+                for (name, unread) in list {
+                    let unread = if unread > 0 { format!(" ({unread} uleste)") } else { String::new() };
+                    self.chat.system(format!("✉ {name}{unread}: /dm {name}"));
+                }
+            }
+            "/dm" => {
+                let name = arg.trim_start_matches('@').to_string();
+                self.net.send(format!("/pubkey {name}"));
+                self.open_dm(&name);
+            }
+            "/profil" | "/profile" => {
+                let name = if arg.is_empty() {
+                    self.chat.my_name().to_string()
+                } else {
+                    arg.trim_start_matches('@').to_string()
+                };
+                if !self.old_server {
+                    self.net.send(format!("/kort {name}"));
+                }
+                self.show_card = Some(name);
+            }
+            "/venn" | "/venner" | "/friends" if arg.is_empty() => {
+                self.chat.view = View::Friends;
+                self.net.send(text.to_string());
+            }
+            "/join" | "/j" => {
+                self.chat.view = View::Room;
+                self.net.send(text.to_string());
+            }
+            "/msg" | "/m" if !arg.contains(' ') => {
+                // `/msg navn` uten tekst: åpne samtalen i stedet.
+                if arg.is_empty() {
+                    self.chat.system("Skriv /msg <navn> <tekst>.");
+                } else {
+                    let name = arg.trim_start_matches('@').to_string();
+                    self.open_dm(&name);
+                }
+            }
+            _ => self.net.send(text.to_string()),
+        }
+    }
+
+    /// Leser et bilde fra disk, skalerer det ned og sender det som `/img`.
+    fn send_image(&mut self, path: &str) {
+        let path = path.trim().trim_matches(['\'', '"']).replace("\\ ", " ");
+        let max = rust_chat::protocol::MAX_IMAGE_W as u32;
+        match image::open(&path) {
+            Ok(img) => {
+                let img = img.thumbnail(max, max).to_rgb8();
+                let pixels: Vec<[u8; 3]> = img.pixels().map(|p| p.0).collect();
+                let line = format!(
+                    "/img {} {} {}",
+                    img.width(),
+                    img.height(),
+                    rust_chat::protocol::encode_image(&pixels)
+                );
+                self.net.send(line);
+            }
+            Err(e) => self.chat.system(format!("Kunne ikke åpne {path}: {e}")),
         }
     }
 
@@ -315,6 +522,69 @@ impl ChatApp {
         self.focus_input = true;
         if self.chat.logged_in.is_some() {
             self.net.send(format!("/dm {name}"));
+        }
+    }
+
+    // ── Talechat ───────────────────────────────────────────────────
+
+    /// Starter lydkortet; serveren får beskjed når det kjører (se `poll_voice`).
+    fn join_voice(&mut self) {
+        if self.voice.is_active() || self.voice_starting {
+            return;
+        }
+        if !self.connected {
+            self.chat.system("Koble til en server først.");
+            return;
+        }
+        self.voice_starting = true;
+        self.voice.start();
+    }
+
+    fn leave_voice(&mut self) {
+        self.voice_starting = false;
+        if self.voice.is_active() {
+            self.voice.stop();
+            self.net.send("/tale av");
+        }
+        self.voice_joined = None;
+    }
+
+    fn toggle_mute(&mut self) {
+        let muted = !self.voice.is_muted();
+        self.voice.set_muted(muted);
+    }
+
+    fn in_voice_list(&self) -> bool {
+        let me = self.chat.my_name();
+        self.chat
+            .voice_members
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(me))
+    }
+
+    fn poll_voice(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some(err) = self.voice.take_error() {
+            self.voice_starting = false;
+            self.chat.system(format!("Talechat: {err}"));
+        }
+        if self.voice_starting {
+            if self.voice.is_active() {
+                self.voice_starting = false;
+                self.voice_joined = Some(now);
+                self.net.send("/tale");
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if let Some(joined) = self.voice_joined {
+            // Serveren tok oss ut (byttet rom, mistet forbindelsen): slå av lyden.
+            if !self.connected || (now - joined > 2.0 && !self.in_voice_list()) {
+                self.voice.stop();
+                self.voice_joined = None;
+            } else {
+                // Snakker-markørene og mikrofonmåleren oppdateres jevnlig.
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
         }
     }
 
@@ -365,8 +635,13 @@ impl ChatApp {
         self.notice = None;
         // Allerede koblet til samme server (f.eks. etter feil passord):
         // prøv igjen på samme tilkobling.
-        if self.connected && with_port(&self.server) == self.server {
-            self.net.send(auth);
+        if (self.connected || self.connecting) && with_port(&self.server) == self.connected_to {
+            if self.connected {
+                self.net.send(auth);
+            } else {
+                // Tilkoblingen er på vei: send når den er oppe.
+                self.pending_auth = Some(auth);
+            }
         } else {
             self.pending_auth = Some(auth);
             self.start_connect();
@@ -377,7 +652,10 @@ impl ChatApp {
         self.pending_auth = None;
         self.screen = Screen::Main;
         self.reconnect = true;
-        self.start_connect();
+        // Allerede koblet til riktig server: bare gå inn.
+        if !(self.connected && with_port(&self.server) == self.connected_to) {
+            self.start_connect();
+        }
     }
 
     // ── Innlogging ─────────────────────────────────────────────────
@@ -439,13 +717,36 @@ impl ChatApp {
             }
         });
         ui.add_space(6.0);
-        prompt(
-            &mut ui,
-            "server",
-            &mut self.server,
-            "127.0.0.1:8080 eller udp://…",
-            false,
-        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("server   ").color(c.faint));
+            let public = with_port(&self.server) == PUBLIC_SERVER;
+            let local = with_port(&self.server) == LOCAL_SERVER;
+            if tbtn(ui, "offentlig", public)
+                .on_hover_text("den felles serveren, alle kan koble til")
+                .clicked()
+            {
+                self.server = PUBLIC_SERVER.to_string();
+            }
+            if tbtn(ui, "lokal", local)
+                .on_hover_text("en server på denne maskinen (Start chat-server.command)")
+                .clicked()
+            {
+                self.server = LOCAL_SERVER.to_string();
+            }
+            let other = !public && !local;
+            if tbtn(ui, "annen …", other).clicked() && !other {
+                self.server.clear();
+            }
+        });
+        if with_port(&self.server) != PUBLIC_SERVER && with_port(&self.server) != LOCAL_SERVER {
+            prompt(
+                &mut ui,
+                "adresse",
+                &mut self.server,
+                "ip:port, eller udp://navn:port",
+                false,
+            );
+        }
         let n = prompt(&mut ui, "bruker", &mut self.name, "brukernavn", false);
         let pw = prompt(&mut ui, "passord", &mut self.password, "minst 6 tegn", true);
         if self.name.is_empty() && !n.has_focus() && !pw.has_focus() && self.notice.is_none() {
@@ -487,7 +788,7 @@ impl ChatApp {
             ui.painter(),
             area,
             "rust-chat // innlogging",
-            "ctrl+q avslutt",
+            "tcp · quic",
             true,
         );
     }
@@ -548,13 +849,12 @@ impl ChatApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for (key, what) in [
-                        ("^K", "hopp"),
-                        ("^P", "profil"),
-                        ("^F", "venner"),
-                        ("esc", "lukk"),
-                        ("/hjelp", "kommandoer"),
-                    ] {
+                    let mut keys = vec![("^K", "hopp"), ("^P", "profil"), ("^F", "venner")];
+                    if self.voice.is_active() {
+                        keys.push(("^M", "demp"));
+                    }
+                    keys.extend([("esc", "lukk"), ("/hjelp", "kommandoer")]);
+                    for (key, what) in keys {
                         ui.label(
                             RichText::new(format!(" {key} "))
                                 .small()
@@ -635,6 +935,8 @@ impl ChatApp {
                     .show(ui, |ui| {
                         self.rooms_box(ui);
                         ui.add_space(8.0);
+                        self.voice_box(ui);
+                        ui.add_space(8.0);
                         self.dms_box(ui);
                     });
             });
@@ -686,6 +988,100 @@ impl ChatApp {
                 query: "#".into(),
                 selected: 0,
             });
+        }
+    }
+
+    /// Talekanalen i rommet: hvem som er med, hvem som snakker, og knappene.
+    fn voice_box(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let active = self.voice.is_active();
+        let members = self.chat.voice_members.clone();
+        let me = self.chat.my_name().to_string();
+        let title = format!("tale · #{}", self.chat.room);
+        let right = if members.is_empty() {
+            String::new()
+        } else {
+            members.len().to_string()
+        };
+        let (mut join, mut leave, mut mute, mut deaf) = (false, false, false, false);
+        boxed(ui, &title, &right, active, |ui| {
+            if members.is_empty() {
+                ui.label(RichText::new("  ingen snakker her").color(c.faint));
+            }
+            for m in &members {
+                let mine = m.name.eq_ignore_ascii_case(&me);
+                let speaking = if mine {
+                    self.voice.me_speaking()
+                } else {
+                    self.voice.speaking(&m.name)
+                };
+                let muted = mine && self.voice.is_muted();
+                ui.horizontal(|ui| {
+                    let (mark, color) = if muted {
+                        ("×", c.err)
+                    } else if speaking {
+                        ("◆", c.ok)
+                    } else {
+                        ("◇", c.faint)
+                    };
+                    ui.label(RichText::new(mark).color(color));
+                    let name = RichText::new(&m.name).color(theme::named(&m.color));
+                    ui.label(if speaking { name.strong() } else { name });
+                    if speaking {
+                        ui.label(RichText::new("snakker").small().color(c.ok));
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            if active {
+                // Mikrofonmåler: ti blokker, logaritmisk som et VU-meter.
+                let lvl = self.voice.mic_level();
+                let db = (20.0 * lvl.max(1e-5).log10()).clamp(-60.0, 0.0);
+                let filled = (((db + 60.0) / 60.0) * 10.0).round() as usize;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(RichText::new("mik ").small().color(c.faint));
+                    let muted = self.voice.is_muted();
+                    for i in 0..10 {
+                        let on = !muted && i < filled;
+                        let color = if !on {
+                            c.line
+                        } else if i >= 8 {
+                            c.err
+                        } else if i >= 6 {
+                            c.accent
+                        } else {
+                            c.ok
+                        };
+                        ui.label(RichText::new("▮").color(color));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let muted = self.voice.is_muted();
+                    mute = tbtn(ui, if muted { "slå på mik" } else { "demp" }, muted)
+                        .on_hover_text("Ctrl+M")
+                        .clicked();
+                    let deafened = self.voice.is_deafened();
+                    deaf = tbtn(ui, if deafened { "lyd på" } else { "lyd av" }, deafened).clicked();
+                    leave = tbtn(ui, "forlat", false).clicked();
+                });
+            } else if self.voice_starting {
+                ui.label(RichText::new("  starter lyd …").color(c.dim));
+            } else {
+                join = tbtn(ui, "bli med i tale", false).clicked();
+            }
+        });
+        if join {
+            self.join_voice();
+        }
+        if leave {
+            self.leave_voice();
+        }
+        if mute {
+            self.toggle_mute();
+        }
+        if deaf {
+            self.voice.set_deafened(!self.voice.is_deafened());
         }
     }
 
@@ -889,6 +1285,10 @@ impl ChatApp {
                 if let Some(n) = open {
                     self.show_card = Some(n);
                 }
+                if self.chat.game.is_some() {
+                    ui.add_space(8.0);
+                    self.game_box(ui);
+                }
             });
     }
 
@@ -1020,6 +1420,77 @@ impl ChatApp {
             if me.is_empty() { "gjest" } else { &me },
             place.trim_start_matches(['#', '@'])
         );
+        // Forslagslista og tastene som styrer den, før feltet selv får tastene.
+        let input_id = Id::unique("chat-input");
+        let has_focus = ui.memory(|m| m.has_focus(input_id));
+        let suggestions = if self.suggest_closed.as_deref() == Some(self.input.as_str()) {
+            Vec::new()
+        } else {
+            self.suggestions()
+        };
+        self.suggest_sel = self.suggest_sel.min(suggestions.len().saturating_sub(1));
+        let mut apply: Option<(String, bool)> = None;
+        if has_focus && !self.modal_open() {
+            let key =
+                |ui: &mut egui::Ui, k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+            // Tab skal aldri flytte fokus bort fra feltet.
+            let tab = key(ui, Key::Tab);
+            if !suggestions.is_empty() {
+                if key(ui, Key::ArrowDown) {
+                    self.suggest_sel = (self.suggest_sel + 1) % suggestions.len();
+                }
+                if key(ui, Key::ArrowUp) {
+                    self.suggest_sel =
+                        (self.suggest_sel + suggestions.len() - 1) % suggestions.len();
+                }
+                let chosen = &suggestions[self.suggest_sel];
+                if tab {
+                    apply = Some((chosen.insert.clone(), false));
+                } else if key(ui, Key::Enter) {
+                    apply = Some((chosen.insert.clone(), chosen.run));
+                } else if key(ui, Key::Escape) {
+                    self.suggest_closed = Some(self.input.clone());
+                }
+            } else if !self.history.is_empty() {
+                // Pil opp/ned blar i det du har sendt før.
+                if key(ui, Key::ArrowUp) {
+                    let pos = self
+                        .history_pos
+                        .map_or(self.history.len() - 1, |p| p.saturating_sub(1));
+                    self.history_pos = Some(pos);
+                    apply = Some((self.history[pos].clone(), false));
+                } else if self.history_pos.is_some() && key(ui, Key::ArrowDown) {
+                    let pos = self.history_pos.unwrap_or(0) + 1;
+                    if pos >= self.history.len() {
+                        self.history_pos = None;
+                        apply = Some((String::new(), false));
+                    } else {
+                        self.history_pos = Some(pos);
+                        apply = Some((self.history[pos].clone(), false));
+                    }
+                }
+            }
+        }
+        if let Some((text, run)) = apply {
+            self.input = text;
+            self.suggest_sel = 0;
+            if run {
+                self.send_input(ui.ctx());
+            } else {
+                // Markøren til slutten av teksten.
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
+                    let end = egui::text::CCursor::new(self.input.chars().count());
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ui.ctx(), input_id);
+                }
+            }
+        }
+        if !suggestions.is_empty() && has_focus && !self.modal_open() {
+            self.suggestion_box(ui, input_rect, &suggestions);
+        }
+
         let mut inp = ui.new_child(UiBuilder::new().max_rect(input_rect.shrink2(vec2(14.0, 14.0))));
         let resp = inp
             .horizontal(|ui| {
@@ -1028,17 +1499,23 @@ impl ChatApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.input)
                         .hint_text(
-                            RichText::new(format!("melding til {place}, eller /kommando"))
+                            RichText::new(format!("melding til {place}, eller / for kommandoer"))
                                 .color(c.faint),
                         )
                         .frame(egui::Frame::NONE)
                         .font(mono(14.5))
                         .desired_width(f32::INFINITY)
                         .char_limit(1000)
-                        .id(Id::unique("chat-input")),
+                        .lock_focus(true)
+                        .id(input_id),
                 )
             })
             .inner;
+        if resp.changed() {
+            self.suggest_sel = 0;
+            self.suggest_closed = None;
+            self.history_pos = None;
+        }
         let focused = resp.has_focus();
         let dots = ".".repeat(((now * 3.0) as usize) % 4);
         let right = if typing_line.is_empty() {
@@ -1060,11 +1537,313 @@ impl ChatApp {
             self.net.send("/typing");
         }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            self.send_input();
+            self.send_input(ui.ctx());
         }
         if self.focus_input && !self.modal_open() {
             resp.request_focus();
             self.focus_input = false;
+        }
+    }
+
+    /// Tre på rad: et klikkbart brett i høyre panel mens et spill pågår.
+    fn game_box(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let Some(game) = self.chat.game.clone() else {
+            return;
+        };
+        let me = self.chat.my_name().to_string();
+        let my_turn = !game.over && game.turn.eq_ignore_ascii_case(&me);
+        let mut send = None;
+        boxed(
+            ui,
+            "tre på rad",
+            if my_turn { "din tur" } else { "" },
+            my_turn,
+            |ui| {
+                ui.label(
+                    RichText::new(format!("X {}  ·  O {}", game.x, game.o))
+                        .small()
+                        .color(c.dim),
+                );
+                ui.add_space(4.0);
+                let cell = 40.0;
+                let (area, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 3.0 * cell), Sense::hover());
+                let x0 = area.center().x - 1.5 * cell;
+                for (i, mark) in game.board.chars().enumerate() {
+                    let r = Rect::from_min_size(
+                        pos2(
+                            x0 + (i % 3) as f32 * cell,
+                            area.top() + (i / 3) as f32 * cell,
+                        ),
+                        vec2(cell, cell),
+                    )
+                    .shrink(2.0);
+                    let resp = ui.interact(r, Id::unique(("ttt-cell", i)), Sense::click());
+                    let free = mark == ' ';
+                    let hover = free && my_turn && resp.hovered();
+                    ui.painter()
+                        .rect_filled(r, 2, if hover { c.select } else { c.bg });
+                    ui.painter().rect_stroke(
+                        r,
+                        2,
+                        Stroke::new(1.0, c.line),
+                        egui::StrokeKind::Inside,
+                    );
+                    let (text, color) = match mark {
+                        'X' => ("X".to_string(), c.accent),
+                        'O' => ("O".to_string(), c.hot),
+                        _ => ((i + 1).to_string(), c.faint),
+                    };
+                    let size = if free { 11.0 } else { 20.0 };
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        mono(size),
+                        color,
+                    );
+                    if free
+                        && my_turn
+                        && resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        send = Some(format!("/ttt {}", i + 1));
+                    }
+                }
+                ui.add_space(4.0);
+                let status = match (&game.winner, game.over) {
+                    (Some(w), _) => format!("{w} vant!"),
+                    (None, true) => "uavgjort".to_string(),
+                    _ if my_turn => "din tur: klikk en rute".to_string(),
+                    _ => format!("venter på {}", game.turn),
+                };
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(status).color(if my_turn { c.ok } else { c.text }));
+                    if tbtn(ui, "avslutt", false).clicked() {
+                        send = Some("/ttt slutt".into());
+                    }
+                });
+            },
+        );
+        if let Some(cmd) = send {
+            self.net.send(cmd);
+        }
+    }
+
+    /// Forslag til det som står i feltet: kommandoer, navn, rom og verdier.
+    fn suggestions(&self) -> Vec<Suggestion> {
+        let input = self.input.as_str();
+        let mut out = Vec::new();
+        // `/ko` → kommandoer som passer.
+        if input.starts_with('/') && !input.contains(' ') {
+            let typed = input.to_lowercase();
+            for c in commands::matching(input) {
+                out.push(Suggestion {
+                    insert: if c.instant() {
+                        c.name.to_string()
+                    } else {
+                        format!("{} ", c.name)
+                    },
+                    label: c.usage(),
+                    hint: c.help.to_string(),
+                    run: c.instant(),
+                });
+            }
+            for (name, args, help) in APP_COMMANDS {
+                if name.starts_with(&typed) {
+                    out.push(Suggestion {
+                        insert: if args.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name} ")
+                        },
+                        label: format!("{name} {args}").trim_end().to_string(),
+                        hint: help.to_string(),
+                        run: args.is_empty(),
+                    });
+                }
+            }
+            return out;
+        }
+        // `/msg ka` → navn, `/join l` → rom, `/banner h` → design …
+        if let Some((cmd, rest)) = input.split_once(' ')
+            && cmd.starts_with('/')
+            && !rest.contains(' ')
+        {
+            let cmd = cmd.to_lowercase();
+            let partial = rest.to_lowercase();
+            let (values, run, space): (Vec<String>, bool, bool) = match cmd.as_str() {
+                "/msg" | "/m" | "/emsg" => (self.known_names(), false, true),
+                "/dm" | "/profil" | "/venn" | "/uvenn" | "/ttt" => {
+                    (self.known_names(), true, false)
+                }
+                "/join" | "/j" => (
+                    self.chat.rooms.iter().map(|r| r.name.clone()).collect(),
+                    true,
+                    false,
+                ),
+                "/banner" => (BANNERS.iter().map(|b| b.to_string()).collect(), true, false),
+                "/effekt" => (EFFECTS.iter().map(|b| b.to_string()).collect(), true, false),
+                "/farge" | "/aksent" => (
+                    rust_chat::COLORS
+                        .iter()
+                        .map(|(n, _)| n.to_string())
+                        .collect(),
+                    true,
+                    false,
+                ),
+                "/tema" | "/fosfor" => (
+                    theme::PALETTES.iter().map(|p| p.name.to_string()).collect(),
+                    true,
+                    false,
+                ),
+                "/avatar" => (AVATARS.iter().map(|a| a.to_string()).collect(), true, false),
+                _ => (Vec::new(), false, false),
+            };
+            let usage = commands::ALL
+                .iter()
+                .find(|c| c.name == cmd && !c.args.is_empty())
+                .map(|c| format!("{} {}", c.args, c.help))
+                .unwrap_or_default();
+            for v in values
+                .into_iter()
+                .filter(|v| v.to_lowercase().starts_with(&partial))
+            {
+                out.push(Suggestion {
+                    insert: format!("{cmd} {v}{}", if space { " " } else { "" }),
+                    label: v,
+                    hint: usage.clone(),
+                    run,
+                });
+            }
+            return out;
+        }
+        // `hei @ka` → navn å nevne.
+        if let Some(word) = input.rsplit(' ').next()
+            && let Some(partial) = word.strip_prefix('@')
+        {
+            let partial = partial.to_lowercase();
+            let head = &input[..input.len() - word.len()];
+            let mut names = self.known_names();
+            names.push(rust_chat::bot::BOT_NAME.to_string());
+            for n in names
+                .into_iter()
+                .filter(|n| n.to_lowercase().starts_with(&partial))
+            {
+                out.push(Suggestion {
+                    insert: format!("{head}@{n} "),
+                    label: format!("@{n}"),
+                    hint: "nevn".into(),
+                    run: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Navn appen kjenner: i rommet, venner, samtaler og forespørsler. Uten meg selv.
+    fn known_names(&self) -> Vec<String> {
+        let me = lower(self.chat.my_name());
+        let mut seen = std::collections::HashSet::new();
+        self.chat
+            .users
+            .iter()
+            .map(|u| u.name.clone())
+            .chain(self.chat.friends.iter().map(|f| f.name.clone()))
+            .chain(self.chat.dm_list().into_iter().map(|(n, _)| n))
+            .chain(self.chat.incoming.iter().cloned())
+            .filter(|n| lower(n) != me && n != rust_chat::bot::BOT_NAME)
+            .filter(|n| seen.insert(lower(n)))
+            .collect()
+    }
+
+    /// Tegner forslagene i en ramme rett over inndatafeltet.
+    fn suggestion_box(&mut self, ui: &mut egui::Ui, input_rect: Rect, items: &[Suggestion]) {
+        let c = p();
+        const MAX_ROWS: usize = 9;
+        let row_h = 22.0;
+        let first = self.suggest_sel.saturating_sub(MAX_ROWS - 1);
+        let shown = items.len().min(MAX_ROWS);
+        let width = (input_rect.width() * 0.75).clamp(360.0, 640.0);
+        let height = shown as f32 * row_h + 26.0;
+        let rect = Rect::from_min_size(
+            pos2(input_rect.left(), input_rect.top() - height - 8.0),
+            vec2(width, height),
+        );
+        let label_w = items
+            .iter()
+            .map(|s| s.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(28);
+        let mut clicked = None;
+        egui::Area::new(Id::unique("suggestions"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ui.ctx(), |ui| {
+                ui.painter().rect_filled(rect, 4, c.panel);
+                let mut y = rect.top() + 14.0;
+                for (i, item) in items.iter().enumerate().skip(first).take(MAX_ROWS) {
+                    let row =
+                        Rect::from_min_size(pos2(rect.left() + 6.0, y), vec2(width - 12.0, row_h));
+                    let resp = ui.interact(row, Id::unique(("suggestion", i)), Sense::click());
+                    let sel = i == self.suggest_sel;
+                    if sel {
+                        ui.painter().rect_filled(row, 2, c.select);
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(row, 2, theme::alpha(c.select, 140));
+                    }
+                    let mid = row.center().y;
+                    ui.painter().text(
+                        pos2(row.left() + 6.0, mid),
+                        egui::Align2::LEFT_CENTER,
+                        if sel { "▶" } else { " " },
+                        mono(12.0),
+                        c.accent,
+                    );
+                    let label: String = item.label.chars().take(28).collect();
+                    ui.painter().text(
+                        pos2(row.left() + 22.0, mid),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{label:<label_w$}"),
+                        mono(13.5),
+                        if sel { c.accent } else { c.text },
+                    );
+                    let cw = 13.5 * 0.6;
+                    // Samme forklaring på flere linjer (verdier til én kommando) vises én gang.
+                    let repeated = i > first && items[i - 1].hint == item.hint;
+                    ui.painter().text(
+                        pos2(row.left() + 22.0 + (label_w as f32 + 3.0) * cw, mid),
+                        egui::Align2::LEFT_CENTER,
+                        if repeated { "" } else { item.hint.as_str() },
+                        mono(12.0),
+                        c.dim,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        clicked = Some(i);
+                    }
+                    y += row_h;
+                }
+                let more = if items.len() > MAX_ROWS {
+                    format!("{}/{}", self.suggest_sel + 1, items.len())
+                } else {
+                    String::new()
+                };
+                theme::frame_title(ui.painter(), rect, "forslag  tab · ↵ · esc", &more, true);
+            });
+        if let Some(i) = clicked {
+            let item = &items[i];
+            self.input = item.insert.clone();
+            self.focus_input = true;
+            if item.run {
+                self.send_input(ui.ctx());
+            }
         }
     }
 
@@ -1246,6 +2025,9 @@ impl ChatApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&k(Key::F))) {
             self.chat.view = View::Friends;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&k(Key::M))) && self.voice.is_active() {
+            self.toggle_mute();
         }
     }
 
@@ -1738,6 +2520,7 @@ fn view_key(v: &View) -> String {
 impl ChatApp {
     /// Utviklerhjelp for skjermbilder uten å klikke. `RUST_CHAT_SHOT_VIEW` kan være
     /// `friends`, `card:navn`, `dm:navn`, `editor`, `palette`, `fosfor:navn`,
+    /// `input:tekst` (skriv i feltet), `send:tekst` (send det),
     /// `login:navn:passord` eller `login:navn:feil:riktig`.
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some((path, view, next)) = self.shot.clone() else {
@@ -1802,6 +2585,17 @@ impl ChatApp {
             self.palette = Some(Palette::default());
         } else if let Some(n) = view.strip_prefix("fosfor:") {
             self.set_phosphor(ctx, n);
+        } else if let Some(rest) = view.strip_prefix("logginn:") {
+            let (name, pw) = rest.split_once(':').unwrap_or((rest, ""));
+            self.name = name.to_string();
+            self.password = pw.to_string();
+            self.submit_login();
+        } else if let Some(text) = view.strip_prefix("input:") {
+            self.input = text.to_string();
+            self.focus_input = true;
+        } else if let Some(text) = view.strip_prefix("send:") {
+            self.input = text.to_string();
+            self.send_input(ctx);
         }
     }
 }
@@ -1820,6 +2614,17 @@ impl eframe::App for ChatApp {
                     .show(ui, |ui| self.login_ui(ui));
             }
             Screen::Main => {
+                // Bilder som dras inn i vinduet deles i chatten.
+                let dropped: Vec<_> = ctx.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect()
+                });
+                for path in dropped {
+                    self.send_image(&path.to_string_lossy());
+                }
                 self.main_ui(ui);
                 self.modals(&ctx);
             }

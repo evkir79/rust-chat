@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_chat::Profile;
 use rust_chat::e2e::{self, Identity};
-use rust_chat::protocol::{Conversation, Event, Friend, RoomInfo, decode_image};
+use rust_chat::protocol::{Conversation, Event, Friend, RoomInfo, Ttt, decode_image};
 
 use crate::card::CardInfo;
 
@@ -48,6 +48,8 @@ pub struct Effect {
     pub notify: bool,
     /// Ny innloggingsnøkkel å huske (`Some(None)` = glem den).
     pub token: Option<Option<String>>,
+    /// Linjer som skal sendes til serveren (krypterte meldinger som ventet på en nøkkel).
+    pub send: Vec<String>,
 }
 
 #[derive(Default)]
@@ -74,6 +76,16 @@ pub struct Chat {
     /// Siste systemmelding, vises på innloggingssiden ved feil.
     pub last_system: Option<String>,
     pub identity: Option<Identity>,
+    /// Offentlige nøkler for ende-til-ende-kryptering, etter navn med små bokstaver.
+    pub keys: HashMap<String, (String, [u8; 32])>,
+    /// Krypterte meldinger som venter på nøkkelen til mottakeren: (navn, tekst).
+    pub pending: Vec<(String, String)>,
+    /// Det jeg skrev i krypterte meldinger, så jeg kan lese mine egne.
+    pub sealed_by_me: HashMap<String, String>,
+    /// Tre på rad i rommet.
+    pub game: Option<Ttt>,
+    /// Hvem som er med i talekanalen i rommet.
+    pub voice_members: Vec<Profile>,
 }
 
 pub fn lower(s: &str) -> String {
@@ -126,10 +138,51 @@ impl Chat {
     /// Glemmer alt som hører til en tilkobling (ved frakobling).
     pub fn reset(&mut self) {
         let identity = self.identity.take();
+        let sealed_by_me = std::mem::take(&mut self.sealed_by_me);
         *self = Chat {
             identity,
+            sealed_by_me,
             ..Default::default()
         };
+    }
+
+    /// En linje fra appen selv (svar på lokale kommandoer som `/hjelp`).
+    pub fn system(&mut self, text: impl Into<String>) {
+        let msg = Msg {
+            from: None,
+            text: text.into(),
+            ts: chrono::Local::now().timestamp(),
+            kind: Kind::System,
+            image: None,
+            mention: false,
+            arrived: 0.0,
+        };
+        match &self.view {
+            View::Dm(peer) => {
+                let peer = peer.clone();
+                self.dms.entry(peer).or_default().push(msg);
+            }
+            _ => self.push_room(msg),
+        }
+    }
+
+    /// Krypterer `text` til `name`. Gir linjen som skal sendes, eller `None` hvis
+    /// vi må hente nøkkelen først (da sendes den når nøkkelen kommer).
+    pub fn seal(&mut self, name: &str, text: &str) -> Option<String> {
+        let Some(id) = &self.identity else {
+            return None;
+        };
+        match self.keys.get(&lower(name)) {
+            Some((real, key)) => {
+                let sealed = id.seal(key, text);
+                self.sealed_by_me.insert(sealed.clone(), text.to_string());
+                Some(format!("/msg {real} {sealed}"))
+            }
+            None => {
+                self.pending.push((name.to_string(), text.to_string()));
+                None
+            }
+        }
     }
 
     fn to_msg(&self, event: Event) -> Option<Msg> {
@@ -171,7 +224,11 @@ impl Chat {
                         (Some(id), false) => id
                             .open(&text, None)
                             .unwrap_or_else(|| "🔒 kunne ikke dekryptere".into()),
-                        _ => "🔒 kryptert melding".into(),
+                        _ => self
+                            .sealed_by_me
+                            .get(&text)
+                            .cloned()
+                            .unwrap_or_else(|| "🔒 kryptert melding".into()),
                     }
                 } else {
                     text
@@ -333,8 +390,26 @@ impl Chat {
                     self.push_room(msg);
                 }
             }
-            Event::Game { .. } | Event::Canvas { .. } | Event::Pixel { .. } | Event::Key { .. } => {
+            Event::Game { game } => self.game = game,
+            Event::Voice { members } => self.voice_members = members,
+            // Lyd håndteres i nettverkstråden og kommer aldri hit.
+            Event::Audio { .. } => {}
+            Event::Key { name, key } => {
+                if let Some(k) = e2e::parse_key(&key) {
+                    self.keys.insert(lower(&name), (name.clone(), k));
+                    // Send meldinger som ventet på denne nøkkelen.
+                    let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+                        .into_iter()
+                        .partition(|(n, _)| n.eq_ignore_ascii_case(&name));
+                    self.pending = waiting;
+                    for (n, text) in ready {
+                        if let Some(line) = self.seal(&n, &text) {
+                            effect.send.push(line);
+                        }
+                    }
+                }
             }
+            Event::Canvas { .. } | Event::Pixel { .. } => {}
         }
         effect
     }
@@ -473,5 +548,48 @@ mod tests {
             0.0,
         );
         assert!(c.messages.is_empty());
+    }
+
+    #[test]
+    fn encrypted_message_waits_for_key() {
+        let kari = Identity::new();
+        let mut c = Chat {
+            identity: Some(Identity::new()),
+            ..Default::default()
+        };
+        // Ingen nøkkel ennå: meldingen venter.
+        assert!(c.seal("kari", "hemmelig").is_none());
+        let effect = c.on_event(
+            Event::Key {
+                name: "Kari".into(),
+                key: kari.public_b64(),
+            },
+            0.0,
+        );
+        assert_eq!(effect.send.len(), 1);
+        let line = &effect.send[0];
+        assert!(line.starts_with("/msg Kari "));
+        assert!(c.pending.is_empty());
+        // Kari kan lese den, og jeg ser min egen tekst i samtalen.
+        let sealed = line.trim_start_matches("/msg Kari ");
+        assert_eq!(kari.open(sealed, None).as_deref(), Some("hemmelig"));
+        assert_eq!(
+            c.sealed_by_me.get(sealed).map(String::as_str),
+            Some("hemmelig")
+        );
+    }
+
+    #[test]
+    fn game_events_are_kept() {
+        let mut c = Chat::default();
+        c.on_event(
+            Event::Game {
+                game: Some(Ttt::new("Even", "Kari")),
+            },
+            0.0,
+        );
+        assert!(c.game.is_some());
+        c.on_event(Event::Game { game: None }, 0.0);
+        assert!(c.game.is_none());
     }
 }

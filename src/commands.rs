@@ -1,4 +1,5 @@
-//! Alle kommandoene, med forklaring. Brukes av kommandomenyen, Tab og `/hjelp`.
+//! Alle kommandoene, med forklaring. Deles av skrivebordsappen og terminalklienten:
+//! forslagsmenyen, Tab-fullføring og `/hjelp`. Her ligger også emoji-snarveiene.
 
 pub struct Cmd {
     pub name: &'static str,
@@ -39,7 +40,7 @@ const fn cmd(
 
 pub const GROUPS: [&str; 7] = ["Chat", "Konto", "Venner", "Rom", "Profil", "Moro", "Annet"];
 
-pub const ALL: [Cmd; 36] = [
+pub const ALL: [Cmd; 37] = [
     cmd(
         "/dm",
         "<navn>",
@@ -80,6 +81,12 @@ pub const ALL: [Cmd; 36] = [
     ),
     cmd("/loggut", "", "logg ut (og glem innloggingen her)", "Konto"),
     cmd("/rom", "", "vis alle rom", "Rom"),
+    cmd(
+        "/tale",
+        "[av]",
+        "bli med i talechatten i rommet (i appen)",
+        "Rom",
+    ),
     cmd("/liste", "", "vis hvem som er her", "Rom"),
     cmd("/nick", "<navn>", "bytt navn", "Profil"),
     cmd("/farge", "<farge>", "bytt farge på navnet ditt", "Profil"),
@@ -171,6 +178,45 @@ pub fn help_lines() -> Vec<String> {
     out
 }
 
+/// `:navn:` blir til emoji før meldingen sendes.
+pub const EMOJI: [(&str, &str); 24] = [
+    (":fire:", "🔥"),
+    (":rust:", "🦀"),
+    (":krabbe:", "🦀"),
+    (":heart:", "❤️"),
+    (":hjerte:", "❤️"),
+    (":smile:", "😄"),
+    (":lol:", "😂"),
+    (":wink:", "😉"),
+    (":cool:", "😎"),
+    (":think:", "🤔"),
+    (":cry:", "😢"),
+    (":wow:", "😮"),
+    (":+1:", "👍"),
+    (":-1:", "👎"),
+    (":clap:", "👏"),
+    (":wave:", "👋"),
+    (":party:", "🎉"),
+    (":rocket:", "🚀"),
+    (":star:", "⭐"),
+    (":skull:", "💀"),
+    (":eyes:", "👀"),
+    (":100:", "💯"),
+    (":coffee:", "☕"),
+    (":pizza:", "🍕"),
+];
+
+pub fn emojify(text: &str) -> String {
+    if !text.contains(':') {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (code, emoji) in EMOJI {
+        out = out.replace(code, emoji);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,8 +227,14 @@ mod tests {
         assert_eq!(names, ["/nick", "/nøkkel"]);
         let names: Vec<_> = matching("/l").iter().map(|c| c.name).collect();
         assert_eq!(names, ["/logginn", "/loggut", "/liste"]);
-        assert_eq!(matching("/").len(), 32);
+        assert_eq!(matching("/").len(), 33);
         assert!(matching("/nick even").is_empty());
         assert!(matching("hei").is_empty());
+    }
+
+    #[test]
+    fn emoji_shortcuts() {
+        assert_eq!(emojify("hei :wave: :rust:"), "hei 👋 🦀");
+        assert_eq!(emojify("ingen kolon"), "ingen kolon");
     }
 }

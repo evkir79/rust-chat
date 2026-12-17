@@ -36,7 +36,10 @@ Appen har sitt eget uttrykk, «terminal-noir»: fosfortekst på nesten svart bak
 
 - **Fosforskjerm**: skrivemaskinfont overalt, rammer med tittelen i kanten, svake CRT-skannlinjer og glød. Velg mellom rav, grønn og is (blå) fosfor, og slå CRT-effekten av og på. Valgene lagres
 - **Logg som i en terminal-IRC**: klokkeslett, navn i en egen kolonne og teksten. Nevninger vises invertert, og nye meldinger skrives inn tegn for tegn
+- **Forslag mens du skriver**: `/` viser alle kommandoene med forklaring, og etter kommandoen foreslås navn, rom, bannere, effekter og farger. `@` foreslår navn å nevne. Tab fullfører, Enter kjører, og pil opp blar i det du har sendt
+- **Alle kommandoene virker**: også kryptert DM (`/emsg`), bilder (`/bilde`, eller dra filen inn i vinduet), tre på rad med klikkbart brett, `/nøkkel`, `/tema` og `/avslutt`
 - **Kommandopalett (Ctrl+K)**: hopp til rom (`#`), personer (`@`) eller handlinger (`>`), eller lag et nytt rom. Ctrl+P åpner profilen og Ctrl+F vennene
+- **Talechat**: hvert rom har en talekanal. Trykk «bli med i tale» (eller skriv `/tale`), og snakk. Du ser hvem som snakker, har en mikrofonmåler, og kan dempe (Ctrl+M) eller slå av lyden. Bruk hodetelefoner, så unngår du ekko
 - **Venner**: send og godta venneforespørsler, se hvem som er pålogget, og start en samtale med ett klikk
 - **Profilkort du designer selv**: banner tegnet med skyggetegn (solnedgang, hav, skog, neon, galakse, lava, is, natt, fersken, ren), animert ASCII-effekt (stjerner, bobler, snø, konfetti), egen aksentfarge, avatar, status og bio, med forhåndsvisning mens du redigerer
 - **Rask og lett**: tegner bare når noe skjer, og bruker rundt 0 % CPU og 40 MB minne når den står i ro, også med CRT-effekten på (Discord bruker gjerne flere hundre MB). Nettverket går i en egen tokio-tråd, så vinduet aldri venter på serveren
@@ -76,10 +79,12 @@ scripts/macos-app.sh --installer          # lag «Rust Chat.app» med ikon og le
 
 Ferdige programmer for Windows, Mac og Linux ligger under [Releases](https://github.com/evkir79/rust-chat/releases/latest). Skrivebordsappen heter `rust-chat-app-*` (på Mac også `Rust-Chat-macos-arm64.zip` med en ferdig `.app`), terminalklienten `rust-chat-client-*`.
 
+Du trenger ingen egen server: appen og terminalklienten kobler til den offentlige serveren automatisk. Bare start, lag en bruker og chat. Vil du heller bruke en server på egen maskin eller i eget nettverk, velg **lokal** eller **annen …** på innloggingen (eller skriv adressen i terminalklienten).
+
 ### Windows
 
 1. Last ned `rust-chat-client-windows-x64.exe`.
-2. Dobbeltklikk. Klienten spør etter serveradressen; skriv f.eks. `192.168.10.213` (porten 8080 legges til automatisk).
+2. Dobbeltklikk, og trykk Enter for å koble til den offentlige serveren. Vil du til en annen server, skriv adressen i stedet, f.eks. `192.168.10.213` (porten 8080 legges til automatisk).
 
 Siden programmet ikke er signert, viser Windows en advarsel første gang. Det er normalt for en liten app som ikke er kjøpt kodesertifikat for — den er ikke farlig.
 
@@ -143,6 +148,7 @@ git tag v0.2.0 && git push origin v0.2.0
 | `/farge <farge>` | Bytter profilfarge: rød, oransje, gul, grønn, cyan, blå, lilla, rosa |
 | `/join <rom>`, `/rom` | Bytter rom, viser romlista |
 | `/liste` | Viser hvem som er i rommet |
+| `/tale`, `/tale av` | Blir med i eller forlater talekanalen i rommet (i appen) |
 | `/msg <navn> <tekst>` | Privat melding (lagres hvis dere begge har bruker) |
 | `/registrer <navn> <passord>` | Lag en fast bruker |
 | `/logginn <navn> <passord>` | Logg inn (klienten husker det) |
@@ -207,9 +213,10 @@ cargo test --workspace
 - `src/history.rs`: historikk på disk som JSON-linjer, komprimert ved oppstart.
 - `src/games.rs`, `src/e2e.rs`, `src/bot.rs`: spill, kryptering og Claude-boten.
 - `src/tcp.rs` og `src/quic.rs`: transportene (QUIC med quinn og rustls/ring).
+- `src/voice.rs`: lydkodeken til talechatten, IMA-ADPCM i ren Rust. 20 ms lyd i 16 kHz blir 164 byte, omtrent 11 KB/s per person som snakker, lite nok for en gratis UDP-tunnel. Serveren videresender lyden (`/v`) bare til dem i talekanalen, i en egen `broadcast`-kanal, så en treg klient mister litt lyd i stedet for chatmeldinger.
 - `src/accounts.rs`: kontoer (argon2id), innloggingsnøkler, lagrede DM-er, venner og profilkort, lagret som JSON.
 - `src/net.rs` og `src/config.rs`: tilkobling (TCP, så QUIC) og lagret innlogging, delt mellom appen og terminalklienten.
-- `app/`: skrivebordsappen, en egen pakke i workspacet så serveren slipper GUI-avhengighetene. `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer, `state.rs` bygger tilstanden fra hendelsene, `theme.rs` har fosforpalettene, rammene og CRT-laget, `app.rs` tegner vinduet og kommandopaletten, `card.rs` tegner profilkort med bannere av skyggetegn og ASCII-effekter, `messages.rs` loggen med skrivemaskineffekt og `icon.rs` appikonet (piksel for piksel, ingen bildefiler).
+- `app/`: skrivebordsappen, en egen pakke i workspacet så serveren slipper GUI-avhengighetene. `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer, `state.rs` bygger tilstanden fra hendelsene, `theme.rs` har fosforpalettene, rammene og CRT-laget, `app.rs` tegner vinduet og kommandopaletten, `card.rs` tegner profilkort med bannere av skyggetegn og ASCII-effekter, `voice.rs` mikrofon og høyttaler med `cpal` (omregning til 16 kHz, stemmesperre, en buffer per taler på 60–300 ms som blandes), `messages.rs` loggen med skrivemaskineffekt og `icon.rs` appikonet (piksel for piksel, ingen bildefiler).
 - `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden, `ui.rs` tegner, `markup.rs` tar seg av markdown, emoji og linjebryting, `theme.rs` har temaene, og `main.rs` kobler til og kjører hendelsesløkka (nettverk, tastatur og mus, animasjonstikk).
 - `src/bin/loadtest.rs`: lasttesten.
 
@@ -224,5 +231,6 @@ cargo test --workspace
 - [x] Innlogging med passord (`argon2`) og lagrede DM-er
 - [x] Skrivebordsapp med venner og egne profilkort
 - [x] Eget visuelt uttrykk i appen («terminal-noir») med kommandopalett
+- [x] Talechat i hvert rom
 - [ ] SSH-tilgang (`ssh chat.example.no`) uten nedlasting
 - [ ] Graceful shutdown, Docker

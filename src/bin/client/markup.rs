@@ -6,44 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
 
-/// `:navn:` blir til emoji før meldingen sendes.
-pub const EMOJI: [(&str, &str); 24] = [
-    (":fire:", "🔥"),
-    (":rust:", "🦀"),
-    (":krabbe:", "🦀"),
-    (":heart:", "❤️"),
-    (":hjerte:", "❤️"),
-    (":smile:", "😄"),
-    (":lol:", "😂"),
-    (":wink:", "😉"),
-    (":cool:", "😎"),
-    (":think:", "🤔"),
-    (":cry:", "😢"),
-    (":wow:", "😮"),
-    (":+1:", "👍"),
-    (":-1:", "👎"),
-    (":clap:", "👏"),
-    (":wave:", "👋"),
-    (":party:", "🎉"),
-    (":rocket:", "🚀"),
-    (":star:", "⭐"),
-    (":skull:", "💀"),
-    (":eyes:", "👀"),
-    (":100:", "💯"),
-    (":coffee:", "☕"),
-    (":pizza:", "🍕"),
-];
-
-pub fn emojify(text: &str) -> String {
-    if !text.contains(':') {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    for (code, emoji) in EMOJI {
-        out = out.replace(code, emoji);
-    }
-    out
-}
+pub use rust_chat::commands::emojify;
 
 /// Sjekker om teksten nevner `name` med `@name`, uten hensyn til store og små bokstaver.
 pub fn mentions(text: &str, name: &str) -> bool {

@@ -264,7 +264,7 @@ pub fn list(
                     let mut job = rich(&msg.text, c.dim, &me);
                     truncate(&mut job, shown);
                     job.wrap.max_width = ui.available_width();
-                    ui.label(job);
+                    ui.add(egui::Label::new(job).wrap());
                 }
                 (Kind::Action, Some(from)) => {
                     ui.label(
@@ -287,7 +287,7 @@ pub fn list(
                     }
                     truncate(&mut job, shown);
                     job.wrap.max_width = ui.available_width();
-                    ui.label(job);
+                    ui.add(egui::Label::new(job).wrap());
                 }
                 (kind, Some(from)) => {
                     let color = theme::named(&from.color);
@@ -360,7 +360,7 @@ pub fn list(
                                 );
                             }
                             job.wrap.max_width = ui.available_width();
-                            ui.label(job);
+                            ui.add(egui::Label::new(job).wrap());
                         }
                     });
                 }

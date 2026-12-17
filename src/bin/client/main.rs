@@ -7,7 +7,7 @@
 //! `udp://` foran adressen for å velge selv.
 
 mod app;
-mod commands;
+use rust_chat::commands;
 mod markup;
 mod theme;
 mod ui;
@@ -24,9 +24,10 @@ use tokio::sync::mpsc;
 
 use app::App;
 
-/// Spør etter serveradressen i terminalen. Tom linje gir standardadressen.
+/// Spør etter serveradressen i terminalen. Tom linje gir den offentlige serveren.
 fn ask_for_addr() -> String {
     use std::io::Write;
+    println!("Trykk Enter for den offentlige serveren, eller skriv en annen adresse.");
     print!("Serveradresse [{DEFAULT_ADDR}]: ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
@@ -158,6 +159,9 @@ async fn run_command(app: &mut App, writer: &mut Writer, text: &str) -> anyhow::
             }
             None => app.system(format!("Velg et tema: /tema <{}>", theme::names())),
         },
+        "/tale" | "/voice" => {
+            app.system("Talechat finnes i skrivebordsappen (Rust Chat). Her i terminalen er det bare tekst.");
+        }
         "/tegn" | "/draw" => {
             app.canvas_open = !app.canvas_open;
             if app.canvas_open {

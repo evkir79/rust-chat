@@ -10,6 +10,8 @@ use rust_chat::net::Link;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tmpsc;
 
+use crate::voice::Voice;
+
 /// Fra vinduet til nettverkstråden.
 enum Cmd {
     Connect(String),
@@ -29,8 +31,18 @@ pub struct Net {
     pub rx: mpsc::Receiver<NetMsg>,
 }
 
+/// Sender linjer til serveren fra andre tråder (lydtråden).
+#[derive(Clone)]
+pub struct NetSender(tmpsc::UnboundedSender<Cmd>);
+
+impl NetSender {
+    pub fn send(&self, line: String) {
+        let _ = self.0.send(Cmd::Send(line));
+    }
+}
+
 impl Net {
-    pub fn start(ctx: egui::Context) -> Self {
+    pub fn start(ctx: egui::Context, voice: Voice) -> Self {
         let (tx, cmd_rx) = tmpsc::unbounded_channel();
         let (msg_tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -41,10 +53,14 @@ impl Net {
                     .enable_all()
                     .build()
                     .expect("tokio");
-                rt.block_on(run(cmd_rx, msg_tx, ctx));
+                rt.block_on(run(cmd_rx, msg_tx, ctx, voice));
             })
             .expect("nettverkstråd");
         Self { tx, rx }
+    }
+
+    pub fn sender(&self) -> NetSender {
+        NetSender(self.tx.clone())
     }
 
     pub fn connect(&self, addr: &str) {
@@ -67,6 +83,7 @@ async fn run(
     mut cmds: tmpsc::UnboundedReceiver<Cmd>,
     out: mpsc::Sender<NetMsg>,
     ctx: egui::Context,
+    voice: Voice,
 ) {
     let emit = |m: NetMsg| {
         let _ = out.send(m);
@@ -106,12 +123,17 @@ async fn run(
                     match n {
                         Ok(0) | Err(_) => break "Mistet forbindelsen til serveren.".to_string(),
                         Ok(_) => {
-                            if let Ok(ev) = serde_json::from_str::<Event>(line.trim_end()) {
-                                let _ = out.send(NetMsg::Event(ev));
+                            match serde_json::from_str::<Event>(line.trim_end()) {
+                                // Lyd går rett til høyttaleren og vekker ikke vinduet.
+                                Ok(Event::Audio { from, data }) => voice.receive(&from, &data),
+                                Ok(ev) => {
+                                    let _ = out.send(NetMsg::Event(ev));
+                                    // Billig: egui slår sammen mange forespørsler til ett nytt bilde.
+                                    ctx.request_repaint();
+                                }
+                                Err(_) => {}
                             }
                             line.clear();
-                            // Billig: egui slår sammen mange forespørsler til ett nytt bilde.
-                            ctx.request_repaint();
                         }
                     }
                 }
