@@ -227,6 +227,15 @@ fn draw_intro(frame: &mut Frame, app: &App) {
             .fg(t.dim)
             .centered(),
     );
+    // Versjonen dukker opp til slutt, så man ser hvilken klient man kjører.
+    if p > 0.9 {
+        lines.push(Line::raw(""));
+        lines.push(
+            Line::from(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .fg(t.shadow)
+                .centered(),
+        );
+    }
 
     let h = lines.len() as u16;
     let y = area.y + area.height.saturating_sub(h) / 2;
@@ -716,6 +725,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         txt(" avslutt"),
     ]);
     let mut status = Vec::new();
+    status.push(format!("v{} ", env!("CARGO_PKG_VERSION")).fg(t.dim));
     if app.unseen > 0 {
         status.push(Span::styled(
             format!("🔔 {} ", app.unseen),
