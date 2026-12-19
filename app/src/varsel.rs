@@ -30,6 +30,8 @@ pub enum About {
 pub struct Note {
     pub title: String,
     pub body: String,
+    /// Leses bare på Mac, der man kan svare på og klikke på varslet.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub about: About,
     /// Gjelder meg spesielt: DM, nevning eller venneforespørsel.
     pub personal: bool,
