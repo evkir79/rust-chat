@@ -1,8 +1,41 @@
 //! Appikonet, tegnet piksel for piksel: en avrundet firkant med oransje
 //! fargeovergang og en hvit snakkeboble med tre prikker. Ingen bildefiler.
 
-/// RGBA-piksler for et kvadratisk ikon på `size` × `size`.
+/// Variantene man kan velge mellom.
+pub const ICONS: [&str; 7] = ["oransje", "rav", "grønn", "is", "lilla", "pride", "mono"];
+
+/// Fargeovergangen (oppe til venstre, nede til høyre) for en variant.
+fn gradient(variant: &str) -> ([f32; 3], [f32; 3]) {
+    match variant {
+        "rav" => ([255.0, 196.0, 48.0], [196.0, 108.0, 0.0]),
+        "grønn" => ([70.0, 225.0, 120.0], [10.0, 120.0, 60.0]),
+        "is" => ([120.0, 220.0, 255.0], [40.0, 108.0, 190.0]),
+        "lilla" => ([190.0, 130.0, 255.0], [88.0, 40.0, 168.0]),
+        "mono" => ([120.0, 120.0, 124.0], [38.0, 38.0, 42.0]),
+        _ => ([247.0, 118.0, 72.0], [187.0, 48.0, 42.0]),
+    }
+}
+
+/// Regnbuestripene i «pride»-varianten, ovenfra og ned.
+const PRIDE: [[f32; 3]; 6] = [
+    [228.0, 3.0, 3.0],
+    [255.0, 140.0, 0.0],
+    [255.0, 237.0, 0.0],
+    [0.0, 128.0, 38.0],
+    [0.0, 77.0, 255.0],
+    [117.0, 7.0, 135.0],
+];
+
+/// RGBA-piksler for det oransje ikonet.
 pub fn rgba(size: u32) -> Vec<u8> {
+    rgba_with(size, "oransje")
+}
+
+/// RGBA-piksler for et kvadratisk ikon på `size` × `size` i en av [`ICONS`].
+/// Ukjent variant gir det oransje.
+pub fn rgba_with(size: u32, variant: &str) -> Vec<u8> {
+    let (c0, c1) = gradient(variant);
+    let pride = variant == "pride";
     let s = size as f32;
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     // Avstand fra et punkt til en avrundet firkant (negativ = innenfor).
@@ -20,7 +53,15 @@ pub fn rgba(size: u32) -> Vec<u8> {
             let bg = rounded(x, y, s / 2.0, s / 2.0, s / 2.0 - m, s / 2.0 - m, s * 0.2);
             let bg_a = (0.5 - bg).clamp(0.0, 1.0);
             let t = (x + y) / (2.0 * s);
-            let mut c = [247.0 - t * 60.0, 118.0 - t * 70.0, 72.0 - t * 30.0];
+            let mut c = if pride {
+                PRIDE[((y / s * PRIDE.len() as f32) as usize).min(PRIDE.len() - 1)]
+            } else {
+                [
+                    c0[0] + (c1[0] - c0[0]) * t,
+                    c0[1] + (c1[1] - c0[1]) * t,
+                    c0[2] + (c1[2] - c0[2]) * t,
+                ]
+            };
             // Lys glans øverst.
             let shine = (1.0 - y / s).powi(3) * 25.0;
             for v in &mut c {
@@ -53,10 +94,11 @@ pub fn rgba(size: u32) -> Vec<u8> {
     out
 }
 
-pub fn icon_data() -> eframe::egui::IconData {
+/// Vinduikonet i en av [`ICONS`].
+pub fn icon_data_for(variant: &str) -> eframe::egui::IconData {
     let size = 256;
     eframe::egui::IconData {
-        rgba: rgba(size),
+        rgba: rgba_with(size, variant),
         width: size,
         height: size,
     }
@@ -66,4 +108,23 @@ pub fn icon_data() -> eframe::egui::IconData {
 pub fn write_png(path: &str, size: u32) -> anyhow::Result<()> {
     image::save_buffer(path, &rgba(size), size, size, image::ColorType::Rgba8)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_variants_render() {
+        let base = rgba_with(64, "oransje");
+        assert_eq!(base, rgba(64));
+        for v in ICONS {
+            let px = rgba_with(64, v);
+            assert_eq!(px.len(), 64 * 64 * 4, "{v}");
+            // Hjørnet er gjennomsiktig, midten dekker.
+            assert_eq!(px[3], 0, "{v}");
+            assert_eq!(px[(32 * 64 + 8) * 4 + 3], 255, "{v}");
+        }
+        assert_ne!(rgba_with(64, "is"), base);
+    }
 }

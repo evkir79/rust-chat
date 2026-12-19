@@ -8,8 +8,11 @@
 mod app;
 mod card;
 mod icon;
+mod media;
 mod messages;
 mod net;
+mod screen;
+mod sound;
 mod state;
 mod theme;
 mod voice;
@@ -32,7 +35,9 @@ fn main() -> eframe::Result {
         .with_app_id("rust-chat")
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([900.0, 560.0])
-        .with_icon(icon::icon_data());
+        .with_icon(icon::icon_data_for(
+            &rust_chat::config::setting("ikon").unwrap_or_default(),
+        ));
     if cfg!(target_os = "macos") {
         // Innholdet går helt opp under trafikklysene, som i Discord og Slack.
         viewport = viewport

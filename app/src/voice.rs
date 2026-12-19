@@ -146,6 +146,21 @@ impl Voice {
         self.shared.mixer.lock().unwrap().speaking(name)
     }
 
+    /// Hvor høyt `name` høres (0–2, 1 er vanlig).
+    pub fn gain(&self, name: &str) -> f32 {
+        let m = self.shared.mixer.lock().unwrap();
+        m.gains.get(&name.to_lowercase()).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_gain(&self, name: &str, gain: f32) {
+        let mut m = self.shared.mixer.lock().unwrap();
+        m.gains.insert(name.to_lowercase(), gain.clamp(0.0, 2.0));
+    }
+
+    pub fn gains(&self) -> HashMap<String, f32> {
+        self.shared.mixer.lock().unwrap().gains.clone()
+    }
+
     pub fn take_error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().take()
     }
@@ -169,6 +184,8 @@ struct Mixer {
     /// Høyttalerens samplingsfrekvens (0 før den er startet).
     out_rate: u32,
     speakers: HashMap<String, Speaker>,
+    /// Lydstyrken du har valgt for hver person (1.0 er vanlig).
+    gains: HashMap<String, f32>,
 }
 
 struct Speaker {
@@ -221,13 +238,14 @@ impl Mixer {
     /// Fyller `out` (mono) med summen av alle som snakker.
     fn pull(&mut self, out: &mut [f32]) {
         out.fill(0.0);
-        for sp in self.speakers.values_mut() {
+        for (name, sp) in &mut self.speakers {
             if !sp.playing {
                 continue;
             }
+            let gain = self.gains.get(&name.to_lowercase()).copied().unwrap_or(1.0);
             for o in out.iter_mut() {
                 match sp.queue.pop_front() {
-                    Some(s) => *o += s,
+                    Some(s) => *o += s * gain,
                     None => {
                         // Tom: vent til det har bygd seg opp igjen.
                         sp.playing = false;

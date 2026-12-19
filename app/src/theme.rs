@@ -2,9 +2,11 @@
 //! rammer med tittelen bygd inn i kanten, og svake CRT-skannlinjer.
 //!
 //! Fargene ligger i en [`Palette`] som kan byttes mens appen kjører
-//! (rav, grønn eller is), så alle farger hentes med [`p()`].
+//! (rav, grønn, is, lilla, rosa, rød, hvit, papir eller «egen» fra en hex-farge),
+//! så alle farger hentes med [`p()`]. «papir» er et lyst tema.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Stroke, Visuals, pos2, vec2,
@@ -38,7 +40,7 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-pub const PALETTES: [Palette; 3] = [
+pub const PALETTES: [Palette; 8] = [
     Palette {
         name: "rav",
         bg: rgb(0x0a0806),
@@ -84,20 +86,160 @@ pub const PALETTES: [Palette; 3] = [
         err: rgb(0xff6b7d),
         select: rgb(0x0d1f30),
     },
+    Palette {
+        name: "lilla",
+        bg: rgb(0x0a0710),
+        panel: rgb(0x0f0b16),
+        line: rgb(0x2e2142),
+        line_hi: rgb(0x7a55a8),
+        text: rgb(0xe9dcff),
+        dim: rgb(0xa08cc4),
+        faint: rgb(0x5a4a78),
+        accent: rgb(0xc07cff),
+        hot: rgb(0xff7ac8),
+        ok: rgb(0x8fe3a0),
+        err: rgb(0xff5c6c),
+        select: rgb(0x1e1430),
+    },
+    Palette {
+        name: "rosa",
+        bg: rgb(0x0d0609),
+        panel: rgb(0x140a0f),
+        line: rgb(0x3d1f2c),
+        line_hi: rgb(0xa0456a),
+        text: rgb(0xffdce9),
+        dim: rgb(0xc48aa2),
+        faint: rgb(0x6e4458),
+        accent: rgb(0xff7eb6),
+        hot: rgb(0xffc27a),
+        ok: rgb(0x9be3a8),
+        err: rgb(0xff5c5c),
+        select: rgb(0x2a1019),
+    },
+    Palette {
+        name: "rød",
+        bg: rgb(0x0b0505),
+        panel: rgb(0x120808),
+        line: rgb(0x3a1a1a),
+        line_hi: rgb(0x9a3a3a),
+        text: rgb(0xffd9d2),
+        dim: rgb(0xc08880),
+        faint: rgb(0x6a403c),
+        accent: rgb(0xff4d4d),
+        hot: rgb(0xffa94d),
+        ok: rgb(0x8fe08a),
+        err: rgb(0xff8a8a),
+        select: rgb(0x2a0f0f),
+    },
+    Palette {
+        name: "hvit",
+        bg: rgb(0x080808),
+        panel: rgb(0x0e0e0e),
+        line: rgb(0x2c2c2c),
+        line_hi: rgb(0x7a7a7a),
+        text: rgb(0xececec),
+        dim: rgb(0x9a9a9a),
+        faint: rgb(0x555555),
+        accent: rgb(0xffffff),
+        hot: rgb(0xffb86b),
+        ok: rgb(0x9be37a),
+        err: rgb(0xff5c4d),
+        select: rgb(0x1c1c1c),
+    },
+    // Lyst tema: mørk blekkfarge på papir.
+    Palette {
+        name: "papir",
+        bg: rgb(0xf3eddf),
+        panel: rgb(0xfaf6ec),
+        line: rgb(0xd6ccb4),
+        line_hi: rgb(0x9a8a68),
+        text: rgb(0x2b2418),
+        dim: rgb(0x6a5c44),
+        faint: rgb(0x9a8e76),
+        accent: rgb(0x9a4a00),
+        hot: rgb(0xb23a12),
+        ok: rgb(0x2e7d32),
+        err: rgb(0xb3261e),
+        select: rgb(0xe8dfc8),
+    },
 ];
 
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+/// Gjeldende palett og den siste egenlagde («egen»). En egenlaget palett
+/// lekkes (noen titalls byte) hver gang den byttes, så `p()` kan gi `'static`.
+struct State {
+    cur: &'static Palette,
+    custom: Option<(&'static Palette, Color32)>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    cur: &PALETTES[0],
+    custom: None,
+});
 static CRT: AtomicBool = AtomicBool::new(true);
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Fargene som gjelder nå.
 pub fn p() -> &'static Palette {
-    &PALETTES[CURRENT.load(Ordering::Relaxed) % PALETTES.len()]
+    state().cur
 }
 
-pub fn set_palette(name: &str) {
-    if let Some(i) = PALETTES.iter().position(|p| p.name == name) {
-        CURRENT.store(i, Ordering::Relaxed);
+/// Velger palett etter navn (`rav`, `papir` …, `egen` for den siste egenlagde)
+/// eller `#rrggbb` (lager «egen» av fargen). Gir `false` hvis det ikke passer.
+pub fn set_palette(name: &str) -> bool {
+    let name = name.trim();
+    let mut st = state();
+    if let Some(pal) = PALETTES.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        st.cur = pal;
+        return true;
     }
+    if name.eq_ignore_ascii_case("egen")
+        && let Some((pal, _)) = st.custom
+    {
+        st.cur = pal;
+        return true;
+    }
+    if let Some(col) = hex(name) {
+        let pal: &'static Palette = Box::leak(Box::new(custom_palette(col)));
+        st.custom = Some((pal, col));
+        st.cur = pal;
+        return true;
+    }
+    false
+}
+
+/// Det som lagres som innstilling for gjeldende palett: navnet, eller
+/// `#rrggbb` for en egenlaget.
+pub fn setting_value() -> String {
+    let st = state();
+    match st.custom {
+        Some((pal, seed)) if std::ptr::eq(pal, st.cur) => to_hex(seed),
+        _ => st.cur.name.to_string(),
+    }
+}
+
+/// Neste palett i rekken (for en knapp som blar): de faste, og «egen» hvis
+/// en slik er laget. Gir navnet eller `#rrggbb`.
+pub fn next_palette_name() -> String {
+    let st = state();
+    let mut names: Vec<&str> = PALETTES.iter().map(|p| p.name).collect();
+    if st.custom.is_some() {
+        names.push("egen");
+    }
+    let i = names.iter().position(|n| *n == st.cur.name).unwrap_or(0);
+    names[(i + 1) % names.len()].to_string()
+}
+
+/// Er gjeldende palett lys (papir)?
+/// Skyggen bak vinduer over chatten.
+pub fn backdrop() -> Color32 {
+    Color32::from_black_alpha(if is_light() { 70 } else { 160 })
+}
+
+pub fn is_light() -> bool {
+    luminance(p().bg) > 0.4
 }
 
 pub fn crt() -> bool {
@@ -110,7 +252,8 @@ pub fn set_crt(on: bool) {
 
 /// Fargen til et fargenavn fra serveren (`blå`, `rosa` …).
 pub fn named(name: &str) -> Color32 {
-    rust_chat::color_rgb(name).map_or(p().dim, |[r, g, b]| Color32::from_rgb(r, g, b))
+    let col = rust_chat::color_rgb(name).map_or(p().dim, |[r, g, b]| Color32::from_rgb(r, g, b));
+    readable_on(col, p().bg, 4.5)
 }
 
 /// `#rrggbb` til farge.
@@ -137,6 +280,120 @@ pub fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// Relativ luminans etter WCAG (0 = svart, 1 = hvitt).
+pub fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// Kontrastforholdet mellom to farger etter WCAG (1..21).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Flytter `c` mot hvitt (mørk bakgrunn) eller svart (lys) til det er lesbart
+/// mot `bg`, med minst `min` i kontrast.
+pub fn readable_on(c: Color32, bg: Color32, min: f32) -> Color32 {
+    let target = if luminance(bg) > 0.4 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let mut out = c;
+    for i in 1..=20 {
+        if contrast(out, bg) >= min {
+            break;
+        }
+        out = mix(c, target, i as f32 * 0.05);
+    }
+    out
+}
+
+/// HSV (alle 0..1, `h` går rundt) til farge.
+pub fn hsv(h: f32, s: f32, v: f32) -> Color32 {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let (s, v) = (s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+    let f = h - h.floor();
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    let (r, g, b) = match h as u32 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    Color32::from_rgb(
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+    )
+}
+
+/// HSL (alle 0..1) til farge.
+pub fn hsl(h: f32, s: f32, l: f32) -> Color32 {
+    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+    let v = l + s * l.min(1.0 - l);
+    let sv = if v <= 0.0 { 0.0 } else { 2.0 * (1.0 - l / v) };
+    hsv(h, sv, v)
+}
+
+/// Fargetone (0..1), metning og lyshet (HSL) til en farge.
+pub fn to_hsl(c: Color32) -> (f32, f32, f32) {
+    let (r, g, b) = (
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+    );
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (mx + mn) / 2.0;
+    let d = mx - mn;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+/// Lager en mørk palett ut fra én farge (`/fosfor #hex`).
+fn custom_palette(seed: Color32) -> Palette {
+    let (h, s, l) = to_hsl(seed);
+    // Nesten grå farger gir en grå palett i stedet for et tilfeldig fargestikk.
+    let tint = if s < 0.08 { 0.0 } else { s.clamp(0.35, 1.0) };
+    let bg = hsl(h, tint * 0.45, 0.035);
+    let accent = readable_on(hsl(h, tint, l.clamp(0.6, 0.75)), bg, 4.5);
+    Palette {
+        name: "egen",
+        bg,
+        panel: hsl(h, tint * 0.42, 0.06),
+        line: hsl(h, tint * 0.4, 0.16),
+        line_hi: hsl(h, tint * 0.45, 0.38),
+        text: hsl(h, tint * 0.6, 0.9),
+        dim: hsl(h, tint * 0.35, 0.62),
+        faint: hsl(h, tint * 0.25, 0.36),
+        accent,
+        hot: hsl(h + 0.45, 0.9, 0.65),
+        ok: rgb(0x8fe3a0),
+        err: rgb(0xff5c5c),
+        select: hsl(h, tint * 0.5, 0.11),
+    }
+}
+
 /// Skrivemaskinfonten i en gitt størrelse.
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
@@ -145,13 +402,19 @@ pub fn mono(size: f32) -> FontId {
 /// Setter egui-stilen etter gjeldende palett. Kalles på nytt når paletten byttes.
 pub fn apply(ctx: &egui::Context) {
     let c = p();
-    let mut v = Visuals::dark();
+    let mut v = if is_light() {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
     v.panel_fill = c.bg;
     v.window_fill = c.panel;
     v.extreme_bg_color = c.bg;
     v.faint_bg_color = c.panel;
     v.override_text_color = Some(c.text);
     v.hyperlink_color = c.accent;
+    v.error_fg_color = c.err;
+    v.warn_fg_color = c.hot;
     v.selection.bg_fill = alpha(c.accent, 70);
     v.selection.stroke = Stroke::new(1.0, c.accent);
     v.window_corner_radius = CornerRadius::same(3);
@@ -271,7 +534,9 @@ pub fn crt_overlay(ctx: &egui::Context) {
         egui::Order::Debug,
         egui::Id::unique("crt"),
     ));
-    let line = Color32::from_black_alpha(34);
+    // På lyst papir må skannlinjene og kantene være mye svakere.
+    let (line_a, edge_a) = if is_light() { (12, 26) } else { (34, 90) };
+    let line = Color32::from_black_alpha(line_a);
     let mut y = rect.top();
     while y < rect.bottom() {
         painter.rect_filled(
@@ -283,7 +548,7 @@ pub fn crt_overlay(ctx: &egui::Context) {
     }
     // Mørke kanter (vignett): fire fargeoverganger fra svart til gjennomsiktig.
     let edge = 90.0;
-    let dark = Color32::from_black_alpha(90);
+    let dark = Color32::from_black_alpha(edge_a);
     let clear = Color32::TRANSPARENT;
     let quad = |pts: [Pos2; 4]| {
         let mut m = egui::Mesh::default();
@@ -312,5 +577,63 @@ pub fn glow(painter: &egui::Painter, rect: Rect, color: Color32) {
             Stroke::new(2.0, alpha(color, *a)),
             egui::StrokeKind::Outside,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(pal: &Palette) {
+        let n = pal.name;
+        assert!(contrast(pal.text, pal.bg) >= 4.5, "{n}: tekst");
+        assert!(contrast(pal.text, pal.panel) >= 4.5, "{n}: tekst på panel");
+        assert!(contrast(pal.dim, pal.bg) >= 3.0, "{n}: dim");
+        assert!(contrast(pal.accent, pal.bg) >= 4.5, "{n}: aksent");
+    }
+
+    #[test]
+    fn contrast_known_values() {
+        assert!((contrast(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 0.01);
+        assert!((contrast(Color32::WHITE, Color32::WHITE) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn presets_readable() {
+        for pal in &PALETTES {
+            check(pal);
+        }
+    }
+
+    #[test]
+    fn custom_readable() {
+        for h in 0..24 {
+            for (s, l) in [(1.0, 0.5), (0.5, 0.3), (1.0, 0.1), (0.2, 0.9)] {
+                check(&custom_palette(hsl(h as f32 / 24.0, s, l)));
+            }
+        }
+        for c in [Color32::BLACK, Color32::WHITE, Color32::from_gray(128)] {
+            check(&custom_palette(c));
+        }
+    }
+
+    #[test]
+    fn hsl_roundtrip() {
+        let (h, s, l) = to_hsl(Color32::from_rgb(200, 80, 40));
+        let c = hsl(h, s, l);
+        assert!(c.r().abs_diff(200) <= 1 && c.g().abs_diff(80) <= 1 && c.b().abs_diff(40) <= 1);
+    }
+
+    #[test]
+    fn set_by_name_and_hex() {
+        assert!(set_palette("papir"));
+        assert!(is_light());
+        assert_eq!(setting_value(), "papir");
+        assert!(set_palette("#33aa66"));
+        assert_eq!(p().name, "egen");
+        assert_eq!(setting_value(), "#33aa66");
+        assert!(!set_palette("finnesikke"));
+        assert!(set_palette("rav"));
+        assert!(!is_light());
     }
 }

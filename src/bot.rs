@@ -166,6 +166,7 @@ mod tests {
                 from: profile(),
                 text: "hei".into(),
                 ts: 0,
+                extra: Default::default(),
             },
         ];
         assert_eq!(transcript(&events), "claude: hei");

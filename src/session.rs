@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::hub::VoiceListener;
-use crate::protocol::{Event, Profile, Ttt, now};
+use crate::hub::MediaListener;
+use crate::protocol::{Event, NEWLINE, Profile, Ttt, now};
 use crate::{Hub, color_rgb};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,8 +22,8 @@ enum Mode {
     Legacy,
 }
 
-/// Største linje vi godtar fra en klient (et bilde på 48×48 er ~14 kB).
-const MAX_LINE: usize = 32 * 1024;
+/// Største linje vi godtar fra en klient (en skjermbit er høyst 60 kB).
+const MAX_LINE: usize = 64 * 1024;
 
 /// Høyst så mange hendelser skrives i én operasjon.
 const MAX_BATCH: usize = 256;
@@ -62,12 +62,15 @@ impl Limiter {
 
 /// Kommandoer som klienten sender ofte av seg selv, og som ikke telles som spam.
 fn is_free(line: &str) -> bool {
-    line.starts_with("/pixel ") || line == "/typing" || line.starts_with("/key ")
+    line.starts_with("/enhet ")
+        || line.starts_with("/pixel ")
+        || line == "/typing"
+        || line.starts_with("/key ")
 }
 
-/// Neste lydbit, eller vent for alltid hvis klienten ikke er i talekanalen.
-async fn next_audio(voice: &mut Option<VoiceListener>) -> Option<Event> {
-    match voice {
+/// Neste lyd- eller skjermbit, eller vent for alltid hvis klienten ikke lytter.
+async fn next_media(media: &mut Option<MediaListener>) -> Option<Event> {
+    match media {
         Some(listener) => listener.recv().await,
         None => std::future::pending().await,
     }
@@ -82,13 +85,26 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    // Filoverføringer har egne tilkoblinger: kjenn dem igjen før brukeren blir med.
+    let reader = match hub.files() {
+        Some(files) => match crate::files::sniff(reader).await? {
+            crate::files::Sniffed::Transfer(request, reader) => {
+                return crate::files::handle(files, request, reader, writer).await;
+            }
+            crate::files::Sniffed::Chat(reader) => reader,
+        },
+        None => crate::files::passthrough(reader),
+    };
     let mut client = hub.join();
     let mut mode = Mode::Plain;
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut limiter = Limiter::new();
     // Lyd fra talekanalen, bare mens klienten er med i den.
-    let mut voice: Option<VoiceListener> = None;
+    let mut voice: Option<MediaListener> = None;
+    // Skjermen klienten ser på, og hvem den tilhører.
+    let mut screen: Option<MediaListener> = None;
+    let mut watching: Option<u64> = None;
 
     let welcome = format!(
         "Velkommen! Du er {} i #{}. Skriv /hjelp for kommandoer.",
@@ -106,6 +122,10 @@ where
                     // Lydbiter kommer 50 ganger i sekundet: utenom spamgrensen og svarene.
                     _ if text.starts_with("/v ") => {
                         client.voice_frame(&text[3..]);
+                        Vec::new()
+                    }
+                    _ if text.starts_with("/s ") => {
+                        client.screen_tile(&text[3..]);
                         Vec::new()
                     }
                     "/json" => {
@@ -145,13 +165,29 @@ where
                             (false, Some(_)) => voice = None,
                             _ => {}
                         }
+                        let now_watching = client.watching();
+                        if now_watching != watching {
+                            screen = now_watching.map(|id| client.screen_listener(id));
+                            watching = now_watching;
+                        }
                         events.iter().flat_map(|e| format(mode, e)).collect()
                     }
                 }
             }
-            audio = next_audio(&mut voice) => match audio {
+            audio = next_media(&mut voice) => match audio {
                 Some(event) if mode == Mode::Json => format(mode, &event),
                 _ => Vec::new(),
+            },
+            tile = next_media(&mut screen) => match tile {
+                // Delingen kan ha stoppet siden sist, uten at klienten sa noe.
+                Some(event) if mode == Mode::Json && client.watching() == watching => {
+                    format(mode, &event)
+                }
+                _ => {
+                    screen = None;
+                    watching = None;
+                    Vec::new()
+                }
             },
             event = client.recv() => {
                 let Some(first) = event else { return Ok(()) };
@@ -160,6 +196,13 @@ where
                 let mut next = Some(first);
                 let mut batch = 0;
                 while let Some((own, event)) = next {
+                    // Kastet ut: si hvorfor, og avslutt økten.
+                    if matches!(event, Event::Kicked { .. }) {
+                        out.extend(format(mode, &event));
+                        write(&mut writer, out).await?;
+                        writer.shutdown().await.ok();
+                        return Ok(());
+                    }
                     if !skip_own(mode, own, &event) {
                         out.extend(format(mode, &event));
                     }
@@ -237,6 +280,17 @@ fn skip_own(mode: Mode, own: bool, event: &Event) -> bool {
 
 /// Gjør en hendelse om til linjer for gitt modus.
 fn format(mode: Mode, event: &Event) -> Vec<String> {
+    let mut lines = format_as(mode, event);
+    if mode != Mode::Json {
+        // Linjeskift i meldinger finnes bare i appen.
+        for l in &mut lines {
+            *l = l.replace(NEWLINE, " ");
+        }
+    }
+    lines
+}
+
+fn format_as(mode: Mode, event: &Event) -> Vec<String> {
     match mode {
         Mode::Json => serde_json::to_string(event).into_iter().collect(),
         Mode::Plain => plain(event),
@@ -261,6 +315,15 @@ fn plain(event: &Event) -> Vec<String> {
             let mut out = vec![format!("{DIM}── tidligere ──{RESET}")];
             out.extend(events.iter().flat_map(plain));
             out.push(format!("{DIM}── nå ──{RESET}"));
+            out
+        }
+        Event::Kicked { reason, .. } => vec![format!("{DIM}* {reason}{RESET}")],
+        Event::Blocked { names } if !names.is_empty() => {
+            vec![format!("{DIM}* Blokkert: {}{RESET}", names.join(", "))]
+        }
+        Event::Found { title, events } => {
+            let mut out = vec![format!("{DIM}── {title}: {} treff ──{RESET}", events.len())];
+            out.extend(events.iter().flat_map(plain));
             out
         }
         Event::Game { game: Some(game) } => board(game),

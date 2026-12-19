@@ -56,18 +56,56 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     let bound = listener.local_addr()?;
     // QUIC lytter på samme portnummer, men over UDP (TCP og UDP har hver sine porter).
-    let endpoint = quic::server_endpoint(bound)?;
+    let identity = std::env::var("CHAT_IDENTITY").unwrap_or_else(|_| "server-identitet.pem".into());
+    let (endpoint, fingerprint) =
+        quic::server_endpoint_with_identity(bound, std::path::Path::new(&identity))?;
 
     print_logo();
     print_connect_hints(bound);
     println!("Lytter på både TCP og UDP (QUIC) port {}.", bound.port());
+    println!(
+        "Serveridentitet i {identity}, fingeravtrykk: {}",
+        quic::group_fingerprint(&fingerprint)
+    );
 
     let history = std::env::var("CHAT_HISTORY").unwrap_or_else(|_| "chat-historikk.jsonl".into());
     let hub = Hub::with_history(std::path::Path::new(&history))?;
     println!("Historikk lagres i {history}.");
     let users = std::env::var("CHAT_USERS").unwrap_or_else(|_| "brukere.json".into());
     let dms = std::env::var("CHAT_DMS").unwrap_or_else(|_| "dm.jsonl".into());
-    let mut hub = hub.with_accounts(std::path::Path::new(&users), std::path::Path::new(&dms))?;
+    let shared = std::env::var("CHAT_SHARED").unwrap_or_else(|_| "felles.json".into());
+    let files_dir = std::env::var("CHAT_FILES").unwrap_or_else(|_| "chat-filer".into());
+    let mut limits = rust_chat::files::Limits::default();
+    if let Some(mb) = std::env::var("CHAT_MAX_FILE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        limits.max_file = mb.saturating_mul(1024 * 1024);
+    }
+    let files = rust_chat::files::Files::open(std::path::Path::new(&files_dir), limits)?;
+    println!("Filer lagres i {files_dir}.");
+    let admins: Vec<String> = std::env::var("CHAT_ADMINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut hub = hub
+        .with_accounts(std::path::Path::new(&users), std::path::Path::new(&dms))?
+        .with_shared(std::path::Path::new(&shared))?
+        .with_files(files);
+    // Et navn ingen har registrert kan tas av hvem som helst, så det får ikke være admin.
+    let (admins, missing): (Vec<String>, Vec<String>) =
+        admins.into_iter().partition(|n| hub.account_exists(n));
+    for name in missing {
+        println!(
+            "[!] CHAT_ADMINS: {name} er ikke registrert, så navnet er ikke administrator. Registrer det og start på nytt."
+        );
+    }
+    hub = hub.with_admins(&admins);
+    if admins.is_empty() {
+        println!("Ingen administratorer. Sett CHAT_ADMINS=navn for å kunne moderere.");
+    }
     println!(
         "{} brukerkontoer i {users}, DM-er i {dms}.",
         hub.account_count()

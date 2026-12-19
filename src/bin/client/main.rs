@@ -42,16 +42,35 @@ fn ask_for_addr() -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Argument, så miljøvariabel, ellers spør vi (f.eks. ved dobbeltklikk på client.exe).
-    let given = std::env::args()
-        .nth(1)
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Godta en ny serveridentitet: glem det som er festet for adressen.
+    let accept_new = args.iter().any(|a| a == "--stol-paa-ny-server");
+    args.retain(|a| a != "--stol-paa-ny-server");
+    let given = args
+        .into_iter()
+        .next()
         .or_else(|| std::env::var("CHAT_ADDR").ok());
     let asked = given.is_none();
     let server = given.map_or_else(ask_for_addr, |a| with_port(&a));
 
+    if accept_new {
+        rust_chat::net::forget(&server);
+    }
     println!("Kobler til {server} …");
     let link = match connect(&server).await {
         Ok(link) => link,
         Err(e) => {
+            if e.is::<rust_chat::net::IdentityChanged>() {
+                eprintln!("{e}");
+                eprintln!(
+                    "Er du sikker på at det er riktig server, start på nytt med --stol-paa-ny-server."
+                );
+                if asked {
+                    eprintln!("Trykk Enter for å avslutte.");
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                }
+                std::process::exit(1);
+            }
             eprintln!("Fikk ikke koblet til {server}. {e}. Kjører serveren?");
             if asked {
                 // Uten dette lukkes vinduet før man rekker å lese feilen.
@@ -345,6 +364,9 @@ async fn run(
                 if let Some(login) = effect.login {
                     config::set_token(&server_key, login.as_deref());
                 }
+                if let Some((account, device)) = effect.device {
+                    config::set_device(&server_key, &account, &device);
+                }
                 if let Some(name) = effect.key_for {
                     flush_pending(&mut app, &mut writer, &name).await?;
                 }
@@ -453,6 +475,13 @@ async fn run(
                         } else if !app.connected {
                             app.system("Ikke tilkoblet.");
                         } else if text.starts_with('/') {
+                            // Enhetsnøkkelen først, så andres feil passord ikke stenger oss ute.
+                            let account = text
+                                .strip_prefix("/logginn ")
+                                .and_then(|r| r.split(' ').next());
+                            if let Some(d) = account.and_then(|a| config::device(&server_key, a)) {
+                                send(&mut writer, &format!("/enhet {d}")).await?;
+                            }
                             if let Flow::Quit = run_command(&mut app, &mut writer, &text).await? {
                                 break;
                             }
@@ -538,10 +567,12 @@ mod tests {
                     RoomInfo {
                         name: "lobby".into(),
                         users: 3,
+                        ..Default::default()
                     },
                     RoomInfo {
                         name: "spill".into(),
                         users: 1,
+                        ..Default::default()
                     },
                 ],
             },
@@ -553,11 +584,13 @@ mod tests {
                 from: p("kari", "rosa"),
                 text: "hei alle sammen! :fire:".into(),
                 ts: now(),
+                extra: Default::default(),
             },
             E::Chat {
                 from: p("even", "blå"),
                 text: "heisann **kari**".into(),
                 ts: now(),
+                extra: Default::default(),
             },
             E::Action {
                 from: p("ola", "grønn"),
@@ -568,6 +601,7 @@ mod tests {
                 from: p("ola", "grønn"),
                 text: "@even se her".into(),
                 ts: now(),
+                extra: Default::default(),
             },
             E::Typing {
                 name: "kari".into(),

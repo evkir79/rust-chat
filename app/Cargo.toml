@@ -1,6 +1,6 @@
 [package]
 name = "rust-chat-app"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 description = "Skrivebordsappen til rust-chat, laget med egui"
 
@@ -10,6 +10,17 @@ chrono = "0.4.46"
 cpal = "0.18.2"
 eframe = "0.38.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+lewton = "0.10.2"
+rfd = "0.15"
 rust-chat = { path = ".." }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "wav", "pcm", "ogg", "vorbis", "flac"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "io-util", "net", "macros", "fs"] }
+
+# Skjermdeling: å fange skjermen. På Linux krever xcap PipeWire m.m. på maskinen,
+# så der kan man foreløpig bare se på andres skjerm.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+xcap = "0.10.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics = "0.3"

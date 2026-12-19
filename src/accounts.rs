@@ -7,7 +7,7 @@
 //! - DM-er mellom to kontoer lagres som JSON-linjer, så de overlever omstart og
 //!   kan leveres til noen som ikke var pålogget.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::{Card, Conversation};
+use crate::protocol::{Card, Conversation, Event, Extra, Profile};
 
 pub const MIN_PASSWORD: usize = 6;
 pub const MAX_PASSWORD: usize = 128;
@@ -74,6 +74,18 @@ pub struct Account {
     /// Hvem som har spurt om å bli venn (navn med små bokstaver).
     #[serde(default)]
     requests: BTreeSet<String>,
+    /// Hvem brukeren har blokkert (navn med små bokstaver).
+    #[serde(default)]
+    pub blocked: BTreeSet<String>,
+    /// SHA-256 av nøkler for enheter som har logget inn før.
+    #[serde(default)]
+    devices: Vec<String>,
+    /// Utestengt av en administrator.
+    #[serde(default)]
+    pub banned: bool,
+    /// Kan ikke skrive før dette tidspunktet.
+    #[serde(default)]
+    pub muted_until: i64,
 }
 
 /// Hva som skjedde da noen trykket «legg til venn».
@@ -94,6 +106,26 @@ pub struct StoredDm {
     pub to: String,
     pub text: String,
     pub ts: i64,
+    #[serde(default, flatten)]
+    pub extra: Extra,
+    /// Meldingen med denne id-en er slettet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+}
+
+impl StoredDm {
+    pub fn event(self) -> Event {
+        Event::Private {
+            from: Profile {
+                name: self.from,
+                color: self.from_color,
+            },
+            to: self.to,
+            text: self.text,
+            ts: self.ts,
+            extra: self.extra,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +135,38 @@ pub struct Accounts {
     /// Kontoer etter navn med små bokstaver.
     users: BTreeMap<String, Account>,
     dms: Vec<StoredDm>,
+}
+
+/// Passordhasher, innloggingsnøkler og DM-er skal bare eieren kunne lese.
+pub(crate) fn only_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Linjene i filen. Ugyldig UTF-8 erstattes, så én ødelagt linje ikke skjuler resten.
+pub(crate) fn lossy_lines(f: File) -> impl Iterator<Item = String> {
+    BufReader::new(f)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|l| String::from_utf8_lossy(&l).into_owned())
+}
+
+/// Erstatter DM-filen. Skrives først ved siden av, så den aldri blir halvskrevet.
+fn rewrite_dms(path: &Path, dms: &[StoredDm]) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = std::io::BufWriter::new(File::create(&tmp)?);
+    only_owner(&tmp);
+    for dm in dms {
+        writeln!(f, "{}", serde_json::to_string(dm)?)?;
+    }
+    f.into_inner()?.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn key(name: &str) -> String {
@@ -122,15 +186,42 @@ impl Accounts {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e.into()),
         };
-        let mut dms = Vec::new();
+        let mut dms: Vec<StoredDm> = Vec::new();
+        let (mut lines, mut unknown) = (0, false);
         if let Ok(f) = File::open(dm_path) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(dm) = serde_json::from_str::<StoredDm>(&line) {
-                    dms.push(dm);
+            let mut place: HashMap<u64, usize> = HashMap::new();
+            for (n, line) in lossy_lines(f).enumerate() {
+                lines += 1;
+                let Ok(mut dm) = serde_json::from_str::<StoredDm>(&line) else {
+                    unknown = true;
+                    continue;
+                };
+                // Filen blir bare lengre, så linjenummeret gir samme id hver gang.
+                if dm.extra.id == 0 {
+                    dm.extra.id = dm.ts.max(0) as u64 * 1_000_000 + (n % 1_000_000) as u64;
+                }
+                match place.get(&dm.extra.id) {
+                    Some(i) => dms[*i] = dm,
+                    None => {
+                        place.insert(dm.extra.id, dms.len());
+                        dms.push(dm);
+                    }
                 }
             }
+            dms.retain(|d| !d.deleted);
+            // Id-ene stiger med tiden, og oppslag bruker at lista er sortert.
+            dms.sort_by_key(|d| d.extra.id);
+        }
+        // Reaksjoner og redigeringer legger til linjer. Skriv filen på nytt når mye er
+        // utdatert, men aldri hvis noe i den ikke lot seg lese: det skal ikke gå tapt.
+        if lines > dms.len() + 1000 && !unknown {
+            rewrite_dms(dm_path, &dms)?;
         }
         let dm_file = OpenOptions::new().create(true).append(true).open(dm_path)?;
+        only_owner(dm_path);
+        if users_path.exists() {
+            only_owner(users_path);
+        }
         Ok(Self {
             users_path: Some(users_path.to_path_buf()),
             dm_file: Some(dm_file),
@@ -155,6 +246,7 @@ impl Accounts {
         let result = serde_json::to_string_pretty(&self.users)
             .map_err(anyhow::Error::from)
             .and_then(|json| Ok(std::fs::write(&tmp, json)?))
+            .map(|()| only_owner(&tmp))
             .and_then(|()| Ok(std::fs::rename(&tmp, path)?));
         if let Err(e) = result {
             eprintln!("[!] kunne ikke lagre kontoer: {e}");
@@ -183,6 +275,10 @@ impl Accounts {
                 card: Card::default(),
                 friends: BTreeSet::new(),
                 requests: BTreeSet::new(),
+                blocked: BTreeSet::new(),
+                devices: Vec::new(),
+                banned: false,
+                muted_until: 0,
             },
         );
         self.new_token(name)
@@ -324,16 +420,95 @@ impl Accounts {
             .map_or_else(|| name.to_string(), |a| a.name.clone())
     }
 
-    pub fn add_dm(&mut self, dm: StoredDm) {
+    fn write_dm(&mut self, dm: &StoredDm) {
         if let Some(f) = &mut self.dm_file
-            && let Ok(json) = serde_json::to_string(&dm)
+            && let Ok(json) = serde_json::to_string(dm)
         {
             let _ = writeln!(f, "{json}");
         }
-        self.dms.push(dm);
     }
 
-    fn between<'a>(&'a self, a: &'a str, b: &'a str) -> impl Iterator<Item = &'a StoredDm> {
+    pub fn add_dm(&mut self, dm: StoredDm) {
+        self.write_dm(&dm);
+        let at = self.dms.partition_point(|d| d.extra.id <= dm.extra.id);
+        self.dms.insert(at, dm);
+    }
+
+    fn dm_place(&self, id: u64) -> Option<usize> {
+        self.dms.binary_search_by_key(&id, |d| d.extra.id).ok()
+    }
+
+    pub fn dms(&self) -> &[StoredDm] {
+        &self.dms
+    }
+
+    pub fn dm(&self, id: u64) -> Option<&StoredDm> {
+        self.dm_place(id).map(|i| &self.dms[i])
+    }
+
+    /// Endrer en lagret DM og skriver den på nytt.
+    pub fn edit_dm(&mut self, id: u64, edit: impl FnOnce(&mut StoredDm)) -> Option<StoredDm> {
+        let i = self.dm_place(id)?;
+        let d = &mut self.dms[i];
+        edit(d);
+        let d = d.clone();
+        self.write_dm(&d);
+        Some(d)
+    }
+
+    pub fn delete_dm(&mut self, id: u64) {
+        let Some(i) = self.dm_place(id) else {
+            return;
+        };
+        let mut d = self.dms.remove(i);
+        // Selve teksten skal ikke ligge igjen i slettemerket.
+        d.text.clear();
+        d.deleted = true;
+        d.extra = Extra {
+            id,
+            ..Default::default()
+        };
+        self.write_dm(&d);
+    }
+
+    /// Endrer en konto og lagrer. `None` hvis den ikke finnes.
+    pub fn edit<R>(&mut self, name: &str, edit: impl FnOnce(&mut Account) -> R) -> Option<R> {
+        let r = edit(self.users.get_mut(&key(name))?);
+        self.save();
+        Some(r)
+    }
+
+    pub fn blocks(&self, who: &str, other: &str) -> bool {
+        self.get(who)
+            .is_some_and(|a| a.blocked.contains(&key(other)))
+    }
+
+    /// En nøkkel som viser at denne enheten har logget inn på kontoen før.
+    pub fn new_device(&mut self, name: &str) -> String {
+        let device: String = rand::random::<[u8; 32]>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        self.edit(name, |a| {
+            a.devices.push(token_hash(&device));
+            if a.devices.len() > 20 {
+                a.devices.remove(0);
+            }
+        });
+        device
+    }
+
+    pub fn knows_device(&self, name: &str, device: &str) -> bool {
+        let h = token_hash(device);
+        self.get(name).is_some_and(|a| a.devices.contains(&h))
+    }
+
+    /// Alle lagrede meldinger mellom to kontoer, eldste først.
+    pub fn whole_conversation<'a>(
+        &'a self,
+        a: &'a str,
+        b: &'a str,
+    ) -> impl DoubleEndedIterator<Item = &'a StoredDm> {
         let (a, b) = (key(a), key(b));
         self.dms.iter().filter(move |d| {
             let (f, t) = (key(&d.from), key(&d.to));
@@ -341,9 +516,17 @@ impl Accounts {
         })
     }
 
+    /// Filene som er avatar eller banner til noen.
+    pub fn card_files(&self) -> impl Iterator<Item = &str> {
+        self.users
+            .values()
+            .flat_map(|a| [a.card.avatar_file.as_str(), a.card.banner_file.as_str()])
+            .filter(|f| !f.is_empty())
+    }
+
     /// De siste meldingene mellom to kontoer, eldste først.
     pub fn conversation(&self, a: &str, b: &str) -> Vec<StoredDm> {
-        let all: Vec<&StoredDm> = self.between(a, b).collect();
+        let all: Vec<&StoredDm> = self.whole_conversation(a, b).collect();
         all[all.len().saturating_sub(DM_PAGE)..]
             .iter()
             .map(|d| (*d).clone())
@@ -448,6 +631,8 @@ mod tests {
                 to: to.into(),
                 text: "hei".into(),
                 ts,
+                extra: Extra::default(),
+                deleted: false,
             });
         }
         assert_eq!(acc.conversation("even", "KARI").len(), 3);

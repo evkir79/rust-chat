@@ -82,6 +82,32 @@ pub fn identity() -> Identity {
     }
 }
 
+/// Enhetsnøkkelen for kontoen på serveren, se `/enhet`.
+pub fn device(server: &str, account: &str) -> Option<String> {
+    read_map("enheter.json").remove(&format!("{server} {}", account.to_lowercase()))
+}
+
+pub fn set_device(server: &str, account: &str, device: &str) {
+    let Some(path) = dir().map(|d| d.join("enheter.json")) else {
+        return;
+    };
+    let mut all = read_map("enheter.json");
+    all.insert(
+        format!("{server} {}", account.to_lowercase()),
+        device.to_string(),
+    );
+    if let Ok(json) = serde_json::to_string_pretty(&all) {
+        let _ = write_private(&path, &json);
+    }
+}
+
+fn read_map(file: &str) -> BTreeMap<String, String> {
+    dir()
+        .and_then(|d| std::fs::read_to_string(d.join(file)).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 fn last_server_path() -> Option<PathBuf> {
     Some(dir()?.join("siste-server.txt"))
 }
@@ -109,5 +135,36 @@ pub fn setting(name: &str) -> Option<String> {
 pub fn set_setting(name: &str, value: &str) {
     if let Some(d) = dir() {
         let _ = write_private(&d.join(format!("{name}.txt")), value);
+    }
+}
+
+fn known_servers_path() -> Option<PathBuf> {
+    Some(dir()?.join("kjente-servere.json"))
+}
+
+fn read_known_servers() -> BTreeMap<String, String> {
+    known_servers_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Fingeravtrykket vi har festet for denne serveren, hvis vi har et.
+pub fn known_server(addr: &str) -> Option<String> {
+    read_known_servers().remove(addr)
+}
+
+/// Fester (eller glemmer, med `None`) fingeravtrykket for serveren.
+pub fn set_known_server(addr: &str, fingerprint: Option<&str>) {
+    let Some(path) = known_servers_path() else {
+        return;
+    };
+    let mut all = read_known_servers();
+    match fingerprint {
+        Some(f) => all.insert(addr.to_string(), f.to_string()),
+        None => all.remove(addr),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&all) {
+        let _ = write_private(&path, &json);
     }
 }

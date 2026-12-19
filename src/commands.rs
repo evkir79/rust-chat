@@ -38,9 +38,11 @@ const fn cmd(
     }
 }
 
-pub const GROUPS: [&str; 7] = ["Chat", "Konto", "Venner", "Rom", "Profil", "Moro", "Annet"];
+pub const GROUPS: [&str; 8] = [
+    "Chat", "Konto", "Venner", "Rom", "Profil", "Moro", "Admin", "Annet",
+];
 
-pub const ALL: [Cmd; 37] = [
+pub const ALL: [Cmd; 58] = [
     cmd(
         "/dm",
         "<navn>",
@@ -73,6 +75,14 @@ pub const ALL: [Cmd; 37] = [
         "del et bilde (eller dra filen inn)",
         "Chat",
     ),
+    cmd("/søk", "<tekst>", "søk i meldingene i rommet", "Chat"),
+    cmd("/festet", "", "vis de festede meldingene", "Chat"),
+    cmd(
+        "/avstemning",
+        "<spørsmål | valg | valg>",
+        "start en avstemning i rommet",
+        "Chat",
+    ),
     cmd(
         "/join",
         "<rom>",
@@ -87,7 +97,23 @@ pub const ALL: [Cmd; 37] = [
         "bli med i talechatten i rommet (i appen)",
         "Rom",
     ),
+    cmd(
+        "/skjerm",
+        "[av]",
+        "del skjermen din med rommet (i appen)",
+        "Rom",
+    ),
     cmd("/liste", "", "vis hvem som er her", "Rom"),
+    cmd("/emne", "<tekst>", "sett emnet i rommet", "Rom"),
+    cmd("/privat", "", "gjør rommet privat eller åpent", "Rom"),
+    cmd(
+        "/inviter",
+        "<navn>",
+        "slipp noen inn i et privat rom",
+        "Rom",
+    ),
+    cmd("/fjern", "<navn>", "send noen ut av rommet", "Rom"),
+    cmd("/slettrom", "", "slett rommet (bare eieren)", "Rom"),
     cmd("/nick", "<navn>", "bytt navn", "Profil"),
     cmd("/farge", "<farge>", "bytt farge på navnet ditt", "Profil"),
     cmd("/tema", "<navn>", "bytt farger på hele chatten", "Profil"),
@@ -118,6 +144,36 @@ pub const ALL: [Cmd; 37] = [
         "stjerner, bobler, snø, konfetti",
         "Profil",
     ),
+    cmd(
+        "/ramme",
+        "<ramme>",
+        "puls, flamme, glitch, regnbue, radar, krone",
+        "Profil",
+    ),
+    cmd(
+        "/skrivestil",
+        "<stil>",
+        "slange, puls, blokk, bølge, radar",
+        "Profil",
+    ),
+    cmd(
+        "/navnestil",
+        "<stil>",
+        "overgang, glød, regnbue, bølge",
+        "Profil",
+    ),
+    cmd(
+        "/aksent2",
+        "<#hex>",
+        "andre aksentfarge: fargeovergang på kortet",
+        "Profil",
+    ),
+    cmd(
+        "/inngangslyd",
+        "<lyd>",
+        "lyd som spilles når du kommer inn i talen",
+        "Profil",
+    ),
     cmd("/venn", "", "vis vennene dine", "Venner"),
     cmd(
         "/venn",
@@ -126,18 +182,50 @@ pub const ALL: [Cmd; 37] = [
         "Venner",
     ),
     cmd("/uvenn", "<navn>", "fjern en venn eller avslå", "Venner"),
+    cmd("/blokker", "<navn>", "skjul og avvis en bruker", "Venner"),
+    cmd(
+        "/opphevblokk",
+        "<navn>",
+        "slutt å blokkere en bruker",
+        "Venner",
+    ),
     cmd("/roll", "[2d6]", "kast terninger", "Moro"),
     cmd("/flip", "", "kast mynt", "Moro"),
     cmd("/8ball", "<spørsmål>", "spør den magiske kula", "Moro"),
     cmd("/ttt", "<navn>", "utfordre noen til tre på rad", "Moro"),
     cmd("/tegn", "", "åpne tegnebrettet", "Moro"),
     cmd("/tøm", "", "tøm tegnebrettet", "Moro"),
+    cmd(
+        "/lydtavle",
+        "<lyd>",
+        "spill en lyd fra lydtavla i talen",
+        "Moro",
+    ),
     cmd("/nøkkel", "", "vis krypteringsnøkler", "Annet"),
     cmd("/hjelp", "", "vis denne lista", "Annet"),
     cmd("/avslutt", "", "lukk chatten", "Annet"),
     cmd("/ttt", "slutt", "avslutt tre på rad", "Moro"),
     cmd("/ttt", "<1-9>", "sett merke i en rute", "Moro"),
     cmd("/dm", "", "vis samtalene dine", "Chat"),
+    cmd("/kast", "<navn>", "kast ut en bruker (admin)", "Admin"),
+    cmd(
+        "/utesteng",
+        "<navn>",
+        "steng ute en bruker (admin)",
+        "Admin",
+    ),
+    cmd(
+        "/opphev",
+        "<navn>",
+        "opphev utestenging eller stum (admin)",
+        "Admin",
+    ),
+    cmd(
+        "/stum",
+        "<navn> <min>",
+        "stum en bruker i antall minutter (admin)",
+        "Admin",
+    ),
 ];
 
 /// Kommandoene som passer til det som er skrevet, f.eks. `/n` → `/nick`, `/nøkkel`.
@@ -224,12 +312,21 @@ mod tests {
     #[test]
     fn menu_filters() {
         let names: Vec<_> = matching("/n").iter().map(|c| c.name).collect();
-        assert_eq!(names, ["/nick", "/nøkkel"]);
+        assert_eq!(names, ["/nick", "/navnestil", "/nøkkel"]);
         let names: Vec<_> = matching("/l").iter().map(|c| c.name).collect();
-        assert_eq!(names, ["/logginn", "/loggut", "/liste"]);
-        assert_eq!(matching("/").len(), 33);
+        assert_eq!(names, ["/logginn", "/loggut", "/liste", "/lydtavle"]);
+        assert_eq!(matching("/").len(), 54);
         assert!(matching("/nick even").is_empty());
         assert!(matching("hei").is_empty());
+    }
+
+    #[test]
+    fn every_group_is_listed() {
+        for c in &ALL {
+            assert!(GROUPS.contains(&c.group), "{} mangler gruppe", c.name);
+        }
+        assert!(ALL.iter().any(|c| c.name == "/stum" && c.group == "Admin"));
+        assert!(ALL.iter().all(|c| c.name != "/svar"));
     }
 
     #[test]

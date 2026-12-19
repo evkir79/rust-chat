@@ -9,13 +9,16 @@ pub mod bot;
 pub mod commands;
 pub mod config;
 pub mod e2e;
+pub mod files;
 pub mod games;
 mod history;
 pub mod hub;
 pub mod net;
 pub mod protocol;
 pub mod quic;
+pub mod screen;
 mod session;
+pub mod shared;
 pub mod tcp;
 pub mod voice;
 

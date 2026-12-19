@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_chat::Profile;
 use rust_chat::e2e::{self, Identity};
-use rust_chat::protocol::{Conversation, Event, Friend, RoomInfo, Ttt, decode_image};
+use rust_chat::protocol::{
+    Asset, Conversation, Event, Extra, Friend, RoomInfo, Sharer, Ttt, decode_image,
+};
 
 use crate::card::CardInfo;
+use crate::sound::Sound;
 
 /// Så mange meldinger holdes i minnet per visning.
-const KEEP: usize = 600;
+const KEEP: usize = 3000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -29,6 +32,8 @@ pub struct Msg {
     pub image: Option<(usize, usize, Vec<u8>)>,
     /// Nevner meg.
     pub mention: bool,
+    /// Id, svar, reaksjoner, vedlegg og lignende.
+    pub extra: Extra,
     /// Når meldingen kom (sekunder), for skrivemaskineffekten. 0 for historikk.
     pub arrived: f64,
 }
@@ -50,6 +55,22 @@ pub struct Effect {
     pub token: Option<Option<String>>,
     /// Linjer som skal sendes til serveren (krypterte meldinger som ventet på en nøkkel).
     pub send: Vec<String>,
+    /// Lyder som hører til det som skjedde.
+    pub sounds: Vec<Sound>,
+    /// Billett til en opplasting: (merkelapp, billett).
+    pub ticket: Option<(String, String)>,
+    /// Lyd fra lydtavla som skal spilles (fil-id).
+    pub board: Option<String>,
+    /// Serveren avsluttet økten: grunnen, og om vi kan koble til igjen.
+    pub kicked: Option<(String, bool)>,
+    /// Enhetsnøkkel å huske for kontoen.
+    pub device: Option<(String, String)>,
+}
+
+/// Treff fra et søk, eller festede meldinger.
+pub struct Found {
+    pub title: String,
+    pub msgs: Vec<Msg>,
 }
 
 #[derive(Default)]
@@ -86,6 +107,17 @@ pub struct Chat {
     pub game: Option<Ttt>,
     /// Hvem som er med i talekanalen i rommet.
     pub voice_members: Vec<Profile>,
+    /// De som deler skjermen sin i rommet.
+    pub sharers: Vec<Sharer>,
+    pub assets: Vec<Asset>,
+    /// Navn jeg har blokkert (små bokstaver).
+    pub blocked: HashSet<String>,
+    pub admin: bool,
+    pub found: Option<Found>,
+    /// Det kan finnes eldre meldinger i rommet enn de vi har hentet.
+    pub more: bool,
+    /// Vi har spurt etter eldre meldinger og venter på svar.
+    pub loading_older: bool,
 }
 
 pub fn lower(s: &str) -> String {
@@ -135,7 +167,16 @@ impl Chat {
         (!want.is_empty()).then(|| format!("/kort {}", want.join(" ")))
     }
 
-    /// Glemmer alt som hører til en tilkobling (ved frakobling).
+    /// Forbindelsen falt: behold meldingene på skjermen til vi er inne igjen,
+    /// men ikke vis noen som skriver, snakker eller deler.
+    pub fn offline(&mut self) {
+        self.typing.clear();
+        self.voice_members.clear();
+        self.sharers.clear();
+        self.game = None;
+    }
+
+    /// Glemmer alt som hører til en tilkobling.
     pub fn reset(&mut self) {
         let identity = self.identity.take();
         let sealed_by_me = std::mem::take(&mut self.sealed_by_me);
@@ -155,6 +196,7 @@ impl Chat {
             kind: Kind::System,
             image: None,
             mention: false,
+            extra: Extra::default(),
             arrived: 0.0,
         };
         match &self.view {
@@ -189,7 +231,13 @@ impl Chat {
         let me = lower(self.my_name());
         let mentions = |text: &str| !me.is_empty() && lower(text).contains(&format!("@{me}"));
         Some(match event {
-            Event::Chat { from, text, ts } => Msg {
+            Event::Chat {
+                from,
+                text,
+                ts,
+                extra,
+            } => Msg {
+                extra,
                 mention: mentions(&text) && lower(&from.name) != me,
                 from: Some(from),
                 text,
@@ -199,6 +247,7 @@ impl Chat {
                 arrived: 0.0,
             },
             Event::Action { from, text, ts } => Msg {
+                extra: Extra::default(),
                 from: Some(from),
                 text,
                 ts,
@@ -208,6 +257,7 @@ impl Chat {
                 arrived: 0.0,
             },
             Event::System { text, ts } => Msg {
+                extra: Extra::default(),
                 from: None,
                 text,
                 ts,
@@ -216,7 +266,13 @@ impl Chat {
                 mention: false,
                 arrived: 0.0,
             },
-            Event::Private { from, to, text, ts } => {
+            Event::Private {
+                from,
+                to,
+                text,
+                ts,
+                extra,
+            } => {
                 let encrypted = e2e::is_sealed(&text);
                 let text = if encrypted {
                     let mine = lower(&from.name) == me;
@@ -238,6 +294,7 @@ impl Chat {
                     text,
                     ts,
                     kind: Kind::Private { to, encrypted },
+                    extra,
                     image: None,
                     mention: false,
                     arrived: 0.0,
@@ -257,6 +314,7 @@ impl Chat {
                     ts,
                     kind: Kind::Chat,
                     image: Some((w as usize, h as usize, pixels)),
+                    extra: Extra::default(),
                     mention: false,
                     arrived: 0.0,
                 }
@@ -265,11 +323,56 @@ impl Chat {
         })
     }
 
-    fn push_room(&mut self, msg: Msg) {
+    fn push_room(&mut self, mut msg: Msg) {
+        // Serveren melder først «gjest-6 kom inn» og så «gjest-6 logget inn som
+        // Kari». Én linje holder: «Kari kom inn».
+        if msg.kind == Kind::System
+            && let Some((guest, name)) = msg.text.split_once(" logget inn som ")
+            && guest.starts_with("gjest-")
+        {
+            let arrived = format!("{guest} kom inn");
+            let text = format!("{name} kom inn");
+            let recent = self.messages.len().saturating_sub(10);
+            if let Some(i) = self.messages[recent..]
+                .iter()
+                .position(|m| m.kind == Kind::System && m.text == arrived)
+            {
+                self.messages.remove(recent + i);
+            }
+            msg.text = text;
+        }
         self.messages.push(msg);
         if self.messages.len() > KEEP {
             self.messages.drain(..self.messages.len() - KEEP);
         }
+    }
+
+    fn all_messages(&mut self) -> impl Iterator<Item = &mut Msg> {
+        self.messages
+            .iter_mut()
+            .chain(self.dms.values_mut().flatten())
+            .chain(self.found.iter_mut().flat_map(|f| f.msgs.iter_mut()))
+    }
+
+    pub fn asset(&self, kind: &str, name: &str) -> Option<&Asset> {
+        self.assets
+            .iter()
+            .find(|a| a.kind == kind && a.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Kan jeg slette andres meldinger i rommet?
+    pub fn moderates(&self) -> bool {
+        self.admin
+            || self.rooms.iter().any(|r| {
+                r.name == self.room
+                    && !r.owner.is_empty()
+                    && r.owner.eq_ignore_ascii_case(self.my_name())
+            })
+    }
+
+    /// Den eldste meldingen vi har med id, for å hente flere.
+    pub fn oldest(&self) -> Option<u64> {
+        self.messages.iter().map(|m| m.extra.id).find(|id| *id > 0)
     }
 
     /// Hvem en privatmelding er med, sett fra meg.
@@ -294,8 +397,42 @@ impl Chat {
             Event::Users { users } => self.users = users,
             Event::Rooms { rooms } => self.rooms = rooms,
             Event::History { events } => {
+                self.more = events.len() >= 100;
+                self.loading_older = false;
                 self.messages = events.into_iter().filter_map(|e| self.to_msg(e)).collect();
             }
+            Event::Older { events, more } => {
+                self.more = more;
+                self.loading_older = false;
+                let older: Vec<Msg> = events.into_iter().filter_map(|e| self.to_msg(e)).collect();
+                self.messages.splice(0..0, older);
+            }
+            Event::Found { title, events } => {
+                let msgs = events.into_iter().filter_map(|e| self.to_msg(e)).collect();
+                self.found = Some(Found { title, msgs });
+            }
+            Event::Update { event } => {
+                if let Some(new) = self.to_msg(*event) {
+                    for old in self.all_messages().filter(|m| m.extra.id == new.extra.id) {
+                        old.text = new.text.clone();
+                        old.extra = new.extra.clone();
+                    }
+                }
+            }
+            Event::Deleted { id } => {
+                self.messages.retain(|m| m.extra.id != id);
+                for list in self.dms.values_mut() {
+                    list.retain(|m| m.extra.id != id);
+                }
+                if let Some(f) = &mut self.found {
+                    f.msgs.retain(|m| m.extra.id != id);
+                }
+            }
+            Event::Assets { list } => self.assets = list,
+            Event::Blocked { names } => self.blocked = names.into_iter().collect(),
+            Event::Ticket { ticket, tag } => effect.ticket = Some((tag, ticket)),
+            Event::Board { file, .. } => effect.board = Some(file),
+            Event::Kicked { reason, again } => effect.kicked = Some((reason, again)),
             Event::Typing { name } => {
                 self.typing.insert(name, now);
             }
@@ -306,8 +443,16 @@ impl Chat {
                 let incoming = lower(&from.name) != lower(self.my_name());
                 if let Some(mut msg) = self.to_msg(event) {
                     msg.arrived = now;
+                    if incoming && self.blocked.contains(&lower(&peer)) {
+                        return effect;
+                    }
                     let viewing = self.view == View::Dm(lower(&peer));
                     effect.notify = incoming && !viewing;
+                    effect.sounds.push(match (incoming, viewing) {
+                        (false, _) => Sound::Sent,
+                        (true, true) => Sound::Message,
+                        (true, false) => Sound::Dm,
+                    });
                     self.dms.entry(lower(&peer)).or_default().push(msg);
                 }
             }
@@ -316,7 +461,14 @@ impl Chat {
                 self.dms.insert(lower(&with), msgs);
             }
             Event::Conversations { list } => self.conversations = list,
-            Event::LoggedIn { name, token } => {
+            Event::LoggedIn {
+                name,
+                token,
+                device,
+                admin,
+            } => {
+                effect.device = device.map(|d| (name.clone(), d));
+                self.admin = admin;
                 self.logged_in = Some(name);
                 if token.is_some() {
                     effect.token = Some(token);
@@ -324,6 +476,8 @@ impl Chat {
             }
             Event::LoggedOut => {
                 self.logged_in = None;
+                self.admin = false;
+                self.blocked.clear();
                 self.friends.clear();
                 self.incoming.clear();
                 self.outgoing.clear();
@@ -355,6 +509,14 @@ impl Chat {
                 outgoing,
             } => {
                 effect.notify = incoming.iter().any(|n| !self.incoming.contains(n));
+                if effect.notify {
+                    effect.sounds.push(Sound::Request);
+                } else if friends.iter().any(|f| {
+                    let known = self.friends.iter().find(|old| old.name == f.name);
+                    f.online && known.is_some_and(|old| !old.online)
+                }) {
+                    effect.sounds.push(Sound::FriendOnline);
+                }
                 // Vennenes status og avatar kan ha endret seg; hent kortene på nytt.
                 for f in &friends {
                     if let Some(c) = self.cards.get_mut(&lower(&f.name)) {
@@ -385,15 +547,75 @@ impl Chat {
                     self.typing.remove(&from.name);
                 }
                 if let Some(mut msg) = self.to_msg(other) {
+                    if msg
+                        .from
+                        .as_ref()
+                        .is_some_and(|f| self.blocked.contains(&lower(&f.name)))
+                    {
+                        return effect;
+                    }
+                    // Svar på en av mine meldinger teller som en nevning.
+                    let me = lower(self.my_name());
+                    if let (Some(q), Some(f)) = (&msg.extra.reply, &msg.from)
+                        && lower(&q.name) == me
+                        && lower(&f.name) != me
+                    {
+                        msg.mention = true;
+                    }
                     msg.arrived = now;
                     effect.notify = msg.mention;
+                    let mine = msg
+                        .from
+                        .as_ref()
+                        .is_some_and(|f| lower(&f.name) == lower(self.my_name()));
+                    effect.sounds.push(match (mine, msg.mention) {
+                        (true, _) => Sound::Sent,
+                        (_, true) => Sound::Mention,
+                        _ => Sound::Message,
+                    });
                     self.push_room(msg);
                 }
             }
-            Event::Game { game } => self.game = game,
-            Event::Voice { members } => self.voice_members = members,
-            // Lyd håndteres i nettverkstråden og kommer aldri hit.
-            Event::Audio { .. } => {}
+            Event::Game { game } => {
+                let me = self.my_name();
+                let is_me = |n: &str| n.eq_ignore_ascii_case(me);
+                if let Some(g) = &game
+                    && self.game.as_ref() != Some(g)
+                    && (is_me(&g.x) || is_me(&g.o))
+                {
+                    if g.winner.as_deref().is_some_and(is_me) {
+                        effect.sounds.push(Sound::Win);
+                    } else {
+                        effect.sounds.push(Sound::Move);
+                    }
+                }
+                self.game = game;
+            }
+            Event::Voice { members } => {
+                let me = self.my_name();
+                let has =
+                    |list: &[Profile], n: &str| list.iter().any(|m| m.name.eq_ignore_ascii_case(n));
+                // Lyd når noen kommer eller går, men bare for dem som er med.
+                if has(&members, me) || has(&self.voice_members, me) {
+                    if members.iter().any(|m| !has(&self.voice_members, &m.name)) {
+                        effect.sounds.push(Sound::VoiceJoin);
+                    } else if self.voice_members.iter().any(|m| !has(&members, &m.name)) {
+                        effect.sounds.push(Sound::VoiceLeave);
+                    }
+                }
+                self.voice_members = members;
+            }
+            Event::Screens { sharers } => {
+                let has = |list: &[Sharer], n: &str| list.iter().any(|s| s.name == n);
+                if sharers.iter().any(|s| !has(&self.sharers, &s.name)) {
+                    effect.sounds.push(Sound::ScreenStart);
+                } else if self.sharers.iter().any(|s| !has(&sharers, &s.name)) {
+                    effect.sounds.push(Sound::ScreenStop);
+                }
+                self.sharers = sharers;
+            }
+            // Lyd og skjermbiter håndteres i nettverkstråden og kommer aldri hit.
+            Event::Audio { .. } | Event::Screen { .. } => {}
             Event::Key { name, key } => {
                 if let Some(k) = e2e::parse_key(&key) {
                     self.keys.insert(lower(&name), (name.clone(), k));
@@ -497,6 +719,7 @@ mod tests {
                 from: p("kari"),
                 text: "hei @Even".into(),
                 ts: 1,
+                extra: Default::default(),
             },
             0.0,
         );
@@ -510,6 +733,7 @@ mod tests {
                 to: "even".into(),
                 text: "psst".into(),
                 ts: 2,
+                extra: Default::default(),
             },
             0.0,
         );
@@ -591,5 +815,82 @@ mod tests {
         assert!(c.game.is_some());
         c.on_event(Event::Game { game: None }, 0.0);
         assert!(c.game.is_none());
+    }
+
+    #[test]
+    fn events_have_the_right_sounds() {
+        let who = |n: &str| Profile {
+            name: n.into(),
+            color: "blå".into(),
+        };
+        let mut chat = Chat {
+            me: Some(who("Even")),
+            ..Default::default()
+        };
+        let say = |from: &str, text: &str| Event::Chat {
+            from: who(from),
+            text: text.into(),
+            ts: 0,
+            extra: Default::default(),
+        };
+        assert_eq!(
+            chat.on_event(say("Kari", "hei"), 1.0).sounds,
+            [Sound::Message]
+        );
+        assert_eq!(
+            chat.on_event(say("Kari", "@even?"), 1.0).sounds,
+            [Sound::Mention]
+        );
+        assert_eq!(chat.on_event(say("Even", "ja"), 1.0).sounds, [Sound::Sent]);
+        let dm = Event::Private {
+            from: who("Kari"),
+            to: "Even".into(),
+            text: "psst".into(),
+            ts: 0,
+            extra: Default::default(),
+        };
+        assert_eq!(chat.on_event(dm, 1.0).sounds, [Sound::Dm]);
+
+        // Tale høres bare når jeg er med.
+        let voice = |names: &[&str]| Event::Voice {
+            members: names.iter().map(|n| who(n)).collect(),
+        };
+        assert!(chat.on_event(voice(&["Kari"]), 1.0).sounds.is_empty());
+        assert_eq!(
+            chat.on_event(voice(&["Kari", "Even"]), 1.0).sounds,
+            [Sound::VoiceJoin]
+        );
+        assert_eq!(
+            chat.on_event(voice(&["Even"]), 1.0).sounds,
+            [Sound::VoiceLeave]
+        );
+
+        // At antall seere endrer seg, er ikke en ny deling.
+        let share = |viewers| Event::Screens {
+            sharers: vec![Sharer {
+                name: "Kari".into(),
+                color: "rosa".into(),
+                viewers,
+            }],
+        };
+        assert_eq!(chat.on_event(share(0), 1.0).sounds, [Sound::ScreenStart]);
+        assert!(chat.on_event(share(1), 1.0).sounds.is_empty());
+        let none = Event::Screens { sharers: vec![] };
+        assert_eq!(chat.on_event(none, 1.0).sounds, [Sound::ScreenStop]);
+    }
+
+    #[test]
+    fn guest_login_becomes_one_line() {
+        let mut chat = Chat::default();
+        for text in [
+            "gjest-6 kom inn",
+            "Ola gikk til #spill",
+            "gjest-6 logget inn som Kari",
+        ] {
+            let text = text.into();
+            chat.on_event(Event::System { text, ts: 0 }, 1.0);
+        }
+        let lines: Vec<&str> = chat.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(lines, ["Ola gikk til #spill", "Kari kom inn"]);
     }
 }

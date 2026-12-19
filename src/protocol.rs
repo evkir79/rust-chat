@@ -4,6 +4,8 @@
 //! Server → klient er én JSON-hendelse per linje, f.eks.
 //! `{"t":"chat","from":{"name":"even","color":"blå"},"text":"hei","ts":1766000000}`.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 /// Tegnebrettets størrelse i ruter.
@@ -38,7 +40,18 @@ pub const BANNERS: [&str; 10] = [
 /// Animerte effekter på profilkortet (`/effekt`).
 pub const EFFECTS: [&str; 5] = ["ingen", "stjerner", "bobler", "snø", "konfetti"];
 
-pub const MAX_BIO: usize = 190;
+/// Rammer rundt avataren (`/ramme`).
+pub const FRAMES: [&str; 7] = [
+    "ingen", "puls", "flamme", "glitch", "regnbue", "radar", "krone",
+];
+
+/// Hvordan «skriver …» ser ut for de andre.
+pub const TYPING_STYLES: [&str; 6] = ["ingen", "slange", "puls", "blokk", "bølge", "radar"];
+
+/// Hvordan navnet tegnes (`/navnestil`).
+pub const NAME_STYLES: [&str; 5] = ["ingen", "overgang", "glød", "regnbue", "bølge"];
+
+pub const MAX_BIO: usize = 500;
 pub const MAX_STATUS: usize = 60;
 
 /// Profilkortet en bruker designer selv. Tomme felt betyr standard.
@@ -61,6 +74,26 @@ pub struct Card {
     /// En av [`EFFECTS`].
     #[serde(default)]
     pub effect: String,
+    /// Andre aksentfarge: kortet får en overgang mellom de to.
+    #[serde(default)]
+    pub accent2: String,
+    /// Bilde som avatar og banner: fil-id, se [`crate::files`]. Kan være animert.
+    #[serde(default)]
+    pub avatar_file: String,
+    #[serde(default)]
+    pub banner_file: String,
+    /// En av [`FRAMES`].
+    #[serde(default)]
+    pub frame: String,
+    /// En av [`NAME_STYLES`].
+    #[serde(default)]
+    pub name_style: String,
+    /// En av [`TYPING_STYLES`].
+    #[serde(default)]
+    pub typing_style: String,
+    /// Lyd fra lydtavla som spilles når du går inn i en talekanal.
+    #[serde(default)]
+    pub entry_sound: String,
 }
 
 /// En venn i vennelista.
@@ -76,11 +109,92 @@ pub struct Friend {
 }
 
 /// Et rom i romlista.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomInfo {
     pub name: String,
     pub users: usize,
+    /// Hva rommet handler om (`/emne`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub topic: String,
+    /// Den som laget rommet, hvis det var en innlogget bruker.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// Bare for inviterte. Vises ikke for andre.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub private: bool,
+    /// Hvem som får se et privat rom. Bare på serveren, sendes aldri.
+    #[serde(skip)]
+    pub members: BTreeSet<String>,
 }
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// Meldingen det svares på.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quote {
+    pub id: u64,
+    pub name: String,
+    /// Begynnelsen av teksten.
+    pub text: String,
+}
+
+/// Alle som har reagert med samme emoji.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    /// En emoji, eller `:navn:` for en egen.
+    pub emoji: String,
+    pub names: Vec<String>,
+    /// De av `names` som brukte superreaksjon (animert).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supers: Vec<String>,
+}
+
+/// En fil i en melding. Hentes med `id`, se [`crate::files`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// Det en melding har utenom tekst og avsender. Gamle meldinger har ingenting av det.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extra {
+    /// Unik på serveren. 0 = kan ikke svares på, redigeres eller reageres på.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub id: u64,
+    /// Skrevet av en innlogget bruker, så navnet ikke kan overtas av andre.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub account: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Quote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Attachment>,
+}
+
+/// Noe brukerne har lastet opp til alle: emoji, klistremerke eller lyd.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    /// En av [`ASSET_KINDS`].
+    pub kind: String,
+    pub name: String,
+    /// Fil-id.
+    pub file: String,
+    pub by: String,
+}
+
+pub const ASSET_KINDS: [&str; 3] = ["emoji", "klistremerke", "lyd"];
+
+/// Linjeskift i en melding. Protokollen er linjebasert, så klienten sender dette tegnet.
+pub const NEWLINE: char = '\u{2028}';
 
 /// Et spill tre på rad. `board` har 9 tegn: `X`, `O` eller mellomrom.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +216,15 @@ pub struct Conversation {
     pub last: i64,
 }
 
+/// En som deler skjermen sin i rommet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sharer {
+    pub name: String,
+    pub color: String,
+    /// Hvor mange som ser på akkurat nå.
+    pub viewers: usize,
+}
+
 /// Alt som kan skje i chatten.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -115,6 +238,8 @@ pub enum Event {
         from: Profile,
         text: String,
         ts: i64,
+        #[serde(default, flatten)]
+        extra: Extra,
     },
     /// `/me`, terninger, myntkast og lignende.
     Action {
@@ -127,6 +252,52 @@ pub enum Event {
         to: String,
         text: String,
         ts: i64,
+        #[serde(default, flatten)]
+        extra: Extra,
+    },
+    /// En melding er endret (redigert, reagert på, festet): hele meldingen på nytt.
+    Update {
+        event: Box<Event>,
+    },
+    Deleted {
+        id: u64,
+    },
+    /// Eldre meldinger i rommet, svar på `/eldre`. `more` = det finnes flere.
+    Older {
+        events: Vec<Event>,
+        more: bool,
+    },
+    /// Svar på `/søk` og `/festet`.
+    Found {
+        title: String,
+        events: Vec<Event>,
+    },
+    /// Emojier, klistremerker og lyder alle kan bruke.
+    Assets {
+        list: Vec<Asset>,
+    },
+    /// Noen spilte en lyd fra lydtavla i talekanalen.
+    Board {
+        from: String,
+        name: String,
+        file: String,
+    },
+    /// Klar til å ta imot filen: koble til på nytt og send den med `ticket`.
+    Ticket {
+        ticket: String,
+        /// Det klienten kalte opplastingen.
+        tag: String,
+    },
+    /// Serveren avslutter økten. `reason` vises til brukeren.
+    Kicked {
+        reason: String,
+        /// Du kan koble til igjen med en gang (du ble bare tatt ut av et rom).
+        #[serde(default)]
+        again: bool,
+    },
+    /// Hvem du har blokkert.
+    Blocked {
+        names: Vec<String>,
     },
     System {
         text: String,
@@ -171,6 +342,13 @@ pub enum Event {
     LoggedIn {
         name: String,
         token: Option<String>,
+        /// Viser at du har logget inn herfra før, så andres feil passord ikke
+        /// stenger deg ute. Sendes med `/enhet` før `/logginn`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        /// Kan slette andres meldinger og utestenge.
+        #[serde(default, skip_serializing_if = "is_default")]
+        admin: bool,
     },
     /// Du er logget ut (eller innloggingsnøkkelen var ugyldig): glem nøkkelen.
     LoggedOut,
@@ -213,6 +391,20 @@ pub enum Event {
         from: String,
         data: String,
     },
+    /// Hvem som deler skjermen sin i rommet ditt, og hvor mange som ser på.
+    Screens {
+        sharers: Vec<Sharer>,
+    },
+    /// En bit av skjermen til en du ser på: JPEG i base64, se [`crate::screen`].
+    /// `w` og `h` er hele skjermens størrelse, `x` og `y` hjørnet til biten.
+    Screen {
+        from: String,
+        w: u16,
+        h: u16,
+        x: u16,
+        y: u16,
+        data: String,
+    },
 }
 
 /// Gjør `#rrggbb`, `rrggbb` eller et fargenavn fra [`crate::COLORS`] om til `#rrggbb`.
@@ -224,6 +416,33 @@ pub fn parse_accent(input: &str) -> Option<String> {
     let hex = input.strip_prefix('#').unwrap_or(input);
     (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
         .then(|| format!("#{}", hex.to_lowercase()))
+}
+
+impl Event {
+    /// Det en melding har utenom teksten, hvis dette er en melding.
+    pub fn extra(&self) -> Option<&Extra> {
+        match self {
+            Event::Chat { extra, .. } | Event::Private { extra, .. } => Some(extra),
+            _ => None,
+        }
+    }
+
+    pub fn extra_mut(&mut self) -> Option<&mut Extra> {
+        match self {
+            Event::Chat { extra, .. } | Event::Private { extra, .. } => Some(extra),
+            _ => None,
+        }
+    }
+
+    /// Avsender og tekst i en melding.
+    pub fn message(&self) -> Option<(&Profile, &str)> {
+        match self {
+            Event::Chat { from, text, .. } | Event::Private { from, text, .. } => {
+                Some((from, text))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Sekunder siden 1970, brukt som tidsstempel.

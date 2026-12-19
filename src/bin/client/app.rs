@@ -154,6 +154,8 @@ pub struct Effect {
     pub key_for: Option<String>,
     /// `Some(Some(nøkkel))`: husk innloggingen. `Some(None)`: glem den.
     pub login: Option<Option<String>>,
+    /// Enhetsnøkkel som skal huskes: konto og nøkkel.
+    pub device: Option<(String, String)>,
 }
 
 impl App {
@@ -286,7 +288,7 @@ impl App {
                     self.system("Skriv /hjelp for kommandoer. Tab fullfører, /tema bytter farger.");
                 }
             }
-            Event::Chat { from, text, ts } => {
+            Event::Chat { from, text, ts, .. } => {
                 self.typing.remove(&from.name);
                 let mine = me.as_deref() == Some(from.name.as_str());
                 let mention = !mine && me.as_deref().is_some_and(|m| markup::mentions(&text, m));
@@ -304,7 +306,9 @@ impl App {
                 from,
                 text,
             }),
-            Event::Private { from, to, text, ts } => {
+            Event::Private {
+                from, to, text, ts, ..
+            } => {
                 let mine = me.as_deref() == Some(from.name.as_str());
                 effect.notify = live && !mine;
                 let encrypted = e2e::is_sealed(&text);
@@ -372,7 +376,27 @@ impl App {
                 h,
             }),
             // Talechat finnes bare i skrivebordsappen.
-            Event::Voice { .. } | Event::Audio { .. } => {}
+            Event::Found { title, events } => {
+                self.system(format!("{title}: {} treff", events.len()));
+                for e in events {
+                    if let Some((from, text)) = e.message() {
+                        self.system(format!("{}: {text}", from.name));
+                    }
+                }
+            }
+            Event::Kicked { reason, .. } => self.system(&reason),
+            // Dette finnes foreløpig bare i appen.
+            Event::Update { .. }
+            | Event::Deleted { .. }
+            | Event::Older { .. }
+            | Event::Assets { .. }
+            | Event::Board { .. }
+            | Event::Ticket { .. }
+            | Event::Blocked { .. }
+            | Event::Voice { .. }
+            | Event::Audio { .. }
+            | Event::Screens { .. }
+            | Event::Screen { .. } => {}
             Event::Canvas { cells } => {
                 self.canvas = cells.bytes().map(|b| b.saturating_sub(b'0')).collect();
                 self.canvas.resize(CANVAS_W * CANVAS_H, 0);
@@ -383,7 +407,13 @@ impl App {
                     effect.key_for = Some(name);
                 }
             }
-            Event::LoggedIn { name, token } => {
+            Event::LoggedIn {
+                name,
+                token,
+                device,
+                ..
+            } => {
+                effect.device = device.map(|d| (name.clone(), d));
                 self.logged_in = Some(name);
                 if token.is_some() {
                     effect.login = Some(token);
@@ -656,6 +686,7 @@ mod tests {
             from: p("kari"),
             text: "hei @even".into(),
             ts: ts(),
+            extra: Default::default(),
         };
         assert!(app.on_event(hi.clone(), true).notify);
         assert!(

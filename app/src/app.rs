@@ -13,15 +13,19 @@ use eframe::egui::{
     Sense, Stroke, TextureHandle, UiBuilder, pos2, vec2,
 };
 use rust_chat::net::{DEFAULT_ADDR, LOCAL_SERVER, PUBLIC_SERVER, with_port};
-use rust_chat::protocol::{BANNERS, Card, EFFECTS};
+use rust_chat::protocol::{BANNERS, Card, EFFECTS, FRAMES, NAME_STYLES, TYPING_STYLES};
 use rust_chat::{commands, config};
 
 use crate::card::{self, CardInfo};
 use crate::messages;
 use crate::net::{Net, NetMsg};
+use crate::screen::{self, Display, Share, Viewer};
+use crate::sound::{self, Sound};
 use crate::state::{Chat, Kind, View, lower};
 use crate::theme::{self, mono, p};
 use crate::voice::Voice;
+
+mod social;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Screen {
@@ -49,6 +53,8 @@ struct Editor {
     color: String,
     original: Card,
     original_color: String,
+    /// Valgt fane: 0 utseende, 1 farger, 2 banner, 3 tekst.
+    tab: usize,
 }
 
 /// Et forslag over inndatafeltet.
@@ -62,14 +68,22 @@ struct Suggestion {
 }
 
 /// Kommandoer som bare finnes i appen.
-const APP_COMMANDS: [(&str, &str, &str); 3] = [
+const APP_COMMANDS: [(&str, &str, &str); 7] = [
+    ("/fil", "", "del en fil (eller dra den inn i vinduet)"),
+    (
+        "/emojier",
+        "",
+        "emojier, klistremerker og lydtavle (Ctrl+E)",
+    ),
+    ("/ikon", "<farge>", "bytt appikon"),
+    ("/lyd", "<0-100|av|på>", "volumet på varsler og lyder"),
     ("/crt", "", "slå skannlinjene av eller på"),
     (
         "/demp",
         "",
         "demp eller slå på mikrofonen i talechatten (Ctrl+M)",
     ),
-    ("/fosfor", "<farge>", "bytt fosforfarge (rav, grønn, is)"),
+    ("/fosfor", "<farge>", "bytt fosforfarge (navn eller #hex)"),
 ];
 
 /// Kommandopaletten (Ctrl+K).
@@ -96,7 +110,18 @@ enum Action {
     Profile,
     Phosphor(&'static str),
     Crt,
+    Share,
     Logout,
+}
+
+/// En delt skjerm vi har åpnet.
+struct Watching {
+    name: String,
+    /// Fyller hele midten i stedet for å dele plassen med chatten.
+    big: bool,
+    since: f64,
+    version: u64,
+    texture: Option<TextureHandle>,
 }
 
 pub struct ChatApp {
@@ -106,6 +131,15 @@ pub struct ChatApp {
     voice_starting: bool,
     /// Når vi ble med i talekanalen (sekunder).
     voice_joined: Option<f64>,
+    viewer: Viewer,
+    /// Skjermen vi ser på: hvem, og bildet slik det sist ble tegnet.
+    watching: Option<Watching>,
+    /// Vi deler skjermen: fangsten, og når den startet (sekunder).
+    share: Option<(Share, f64)>,
+    /// Velg skjerm og bekreft før delingen starter.
+    share_picker: Option<Vec<Display>>,
+    /// Rommet og visningen vi skal tilbake til etter et brudd.
+    resume: Option<(String, View)>,
     chat: Chat,
     screen: Screen,
     server: String,
@@ -116,8 +150,13 @@ pub struct ChatApp {
     label: String,
     /// Feil eller info på innloggingssiden.
     notice: Option<String>,
+    /// Serveren har fått ny identitet (adresse, fingeravtrykk). Ingen automatisk ny tilkobling.
+    identity_changed: Option<(String, String)>,
     /// Linje som sendes når tilkoblingen er oppe (`/token`, `/logginn` …).
     pending_auth: Option<String>,
+    /// Enhetsnøkkelen som sendes før innloggingen.
+    device: Option<String>,
+    quality: screen::Quality,
     waiting_login: bool,
     /// Serveren er eldre enn v0.4.0 og har ikke venner og profilkort.
     old_server: bool,
@@ -136,7 +175,11 @@ pub struct ChatApp {
 
     input: String,
     last_typing: f64,
-    textures: HashMap<u64, TextureHandle>,
+    social: social::Social,
+    /// Tiden i dette bildet (sekunder).
+    now: f64,
+    /// Profilredigeringen vil ha et bilde: `true` er banner, `false` avatar.
+    editor_pick: Option<bool>,
     show_card: Option<String>,
     editor: Option<Editor>,
     palette: Option<Palette>,
@@ -152,6 +195,8 @@ pub struct ChatApp {
     focus_input: bool,
     /// Utviklerhjelp: `RUST_CHAT_SHOT=fil.png` tar et skjermbilde og avslutter.
     /// `RUST_CHAT_SHOT_VIEW` velger hva som vises (se [`ChatApp::screenshot`]).
+    /// Testpekeren: hendelser som legges inn i neste bilde.
+    fake_input: Vec<egui::Event>,
     shot: Option<(String, String, f64)>,
 }
 
@@ -164,14 +209,26 @@ impl ChatApp {
         theme::fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let voice = Voice::new();
-        let net = Net::start(cc.egui_ctx.clone(), voice.clone());
+        let viewer = Viewer::default();
+        let net = Net::start(cc.egui_ctx.clone(), voice.clone(), viewer.clone());
         voice.set_net(net.sender());
+        let gains: HashMap<String, f32> = config::setting("stemmer")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for (name, gain) in &gains {
+            voice.set_gain(name, *gain);
+        }
         let server = config::last_server().unwrap_or_else(|| DEFAULT_ADDR.to_string());
         let mut app = Self {
             net,
             voice,
             voice_starting: false,
             voice_joined: None,
+            viewer,
+            watching: None,
+            share: None,
+            share_picker: None,
+            resume: None,
             chat: Chat {
                 identity: Some(config::identity()),
                 ..Default::default()
@@ -183,7 +240,10 @@ impl ChatApp {
             connected_to: String::new(),
             label: String::new(),
             notice: None,
+            identity_changed: None,
             pending_auth: None,
+            device: None,
+            quality: screen::Quality::Balanced,
             waiting_login: false,
             old_server: false,
             reconnect: false,
@@ -195,7 +255,9 @@ impl ChatApp {
             boot: None,
             input: String::new(),
             last_typing: 0.0,
-            textures: HashMap::new(),
+            social: Default::default(),
+            now: 0.0,
+            editor_pick: None,
             show_card: None,
             editor: None,
             palette: None,
@@ -206,6 +268,7 @@ impl ChatApp {
             friends_tab: FriendsTab::Online,
             add_friend: String::new(),
             focus_input: true,
+            fake_input: Vec::new(),
             shot: std::env::var("RUST_CHAT_SHOT").ok().map(|p| {
                 (
                     p,
@@ -214,7 +277,6 @@ impl ChatApp {
                 )
             }),
         };
-        // Husker vi en innlogging for serveren, går vi rett inn.
         // Husker vi en innlogging for serveren, går vi rett inn. Ellers kobler vi
         // ikke til før man logger inn: serveren viser hver tilkobling som en gjest.
         if let Some(token) = config::token(&app.server) {
@@ -231,7 +293,16 @@ impl ChatApp {
         self.connected_to = self.server.clone();
         self.connecting = true;
         self.notice = None;
+        self.identity_changed = None;
         self.net.connect(&self.server);
+    }
+
+    /// Stoler på den nye identiteten og kobler til på nytt.
+    fn trust_new_identity(&mut self) {
+        if let Some((addr, fingerprint)) = self.identity_changed.take() {
+            rust_chat::net::trust(&addr, &fingerprint);
+            self.start_connect();
+        }
     }
 
     /// Leser alt nettverkstråden har sendt siden sist.
@@ -243,15 +314,26 @@ impl ChatApp {
                 NetMsg::Connected(label) => {
                     self.old_server = false;
                     self.last_error = None;
+                    // Nytt øyeblikksbilde er på vei; det gamle stod bare til nå.
+                    self.chat.reset();
+                    if self.resume.is_some() {
+                        sound::play(Sound::Online);
+                    }
                     self.connected = true;
                     self.connecting = false;
+                    crate::media::set_server(&label);
                     self.label = label;
                     config::set_last_server(&self.server);
                     if let Some(id) = &self.chat.identity {
                         self.net.send(format!("/key {}", id.public_b64()));
                     }
                     if let Some(auth) = self.pending_auth.take() {
+                        if let Some(d) = self.device.take() {
+                            self.net.send(format!("/enhet {d}"));
+                        }
                         self.net.send(auth);
+                    } else if self.screen == Screen::Main {
+                        self.resume_room(); // gjest
                     }
                 }
                 NetMsg::Disconnected(reason) => {
@@ -259,19 +341,27 @@ impl ChatApp {
                         self.voice.stop();
                     }
                     self.voice_joined = None;
+                    self.stop_share(false);
+                    self.close_screen(false);
+                    let was_connected = self.connected;
                     self.connected = false;
                     self.connecting = false;
                     self.last_attempt = now;
-                    self.chat.reset();
                     if !reason.is_empty() {
                         self.notice = Some(friendly_error(&reason));
                         self.last_error = Some(reason.clone());
                     }
                     if self.screen == Screen::Main && self.reconnect {
+                        if was_connected {
+                            sound::play(Sound::Offline);
+                            self.resume = Some((self.chat.room.clone(), self.chat.view.clone()));
+                        }
+                        self.chat.offline();
                         if let Some(t) = config::token(&self.server) {
                             self.pending_auth = Some(format!("/token {t}"));
                         }
                     } else {
+                        self.chat.reset();
                         self.screen = Screen::Login;
                         // Tom grunn betyr at vi koblet fra med vilje for å koble til på nytt.
                         if !reason.is_empty() {
@@ -279,7 +369,30 @@ impl ChatApp {
                         }
                     }
                 }
+                NetMsg::IdentityChanged {
+                    addr,
+                    fingerprint,
+                    text,
+                } => {
+                    self.connected = false;
+                    self.connecting = false;
+                    self.last_attempt = now;
+                    self.notice = Some(text.clone());
+                    self.last_error = Some(text);
+                    if self.screen == Screen::Main && self.reconnect {
+                        self.chat.offline();
+                        if let Some(t) = config::token(&self.server) {
+                            self.pending_auth = Some(format!("/token {t}"));
+                        }
+                    } else {
+                        self.chat.reset();
+                        self.screen = Screen::Login;
+                        self.waiting_login = false;
+                    }
+                    self.identity_changed = Some((addr, fingerprint));
+                }
                 NetMsg::Event(ev) => {
+                    let ev = *ev;
                     // En eldre server kjenner ikke `/kort`: slutt å spørre og si fra.
                     if let rust_chat::Event::System { text, .. } = &ev
                         && text.starts_with("Ukjent kommando /kort")
@@ -287,17 +400,56 @@ impl ChatApp {
                         self.old_server = true;
                         continue;
                     }
+                    let logged_in = matches!(ev, rust_chat::Event::LoggedIn { .. });
                     let is_system = matches!(ev, rust_chat::Event::System { .. });
                     let effect = self.chat.on_event(ev, now);
                     notify |= effect.notify;
                     for line in effect.send {
                         self.net.send(line);
                     }
+                    if let Some((tag, ticket)) = effect.ticket {
+                        self.on_ticket(ctx, &tag, ticket);
+                    }
+                    if let Some(file) = effect.board
+                        && !self.voice.is_deafened()
+                    {
+                        crate::media::play(&file);
+                    }
+                    if let Some((account, device)) = effect.device {
+                        config::set_device(&self.server, &account, &device);
+                    }
+                    if let Some((reason, again)) = effect.kicked {
+                        sound::play(Sound::Error);
+                        self.resume = None;
+                        if again {
+                            // Bare ut av rommet: koble til igjen, men i lobbyen.
+                            self.chat.room.clear();
+                            self.chat.view = View::Room;
+                        } else {
+                            self.reconnect = false;
+                            self.screen = Screen::Login;
+                            self.net.disconnect();
+                        }
+                        self.notice = Some(reason.clone());
+                        self.last_error = Some(reason);
+                        continue;
+                    }
+                    let focused = ctx.input(|i| i.focused);
+                    for s in effect.sounds {
+                        // Vanlige meldinger er stille når du allerede ser på dem.
+                        if s != Sound::Message || !focused || self.chat.view != View::Room {
+                            sound::play(s);
+                        }
+                    }
+                    if logged_in && self.screen == Screen::Main {
+                        self.resume_room();
+                    }
                     if let Some(token) = effect.token {
                         config::set_token(&self.server, token.as_deref());
                         if token.is_none() && self.chat.logged_in.is_none() {
                             // Utlogget eller utløpt nøkkel: tilbake til innloggingen.
                             self.reconnect = false;
+                            self.resume = None;
                             self.screen = Screen::Login;
                             self.net.disconnect();
                         }
@@ -306,6 +458,7 @@ impl ChatApp {
                         self.waiting_login = false;
                         self.screen = Screen::Main;
                         self.reconnect = true;
+                        sound::play(Sound::Login);
                         self.password.clear();
                         self.notice = None;
                         // Feilmeldinger fra innloggingsforsøkene hører ikke hjemme i chatten.
@@ -313,12 +466,16 @@ impl ChatApp {
                     } else if self.waiting_login && is_system {
                         // Feil passord, opptatt navn osv.: vis feilen og slipp knappen.
                         self.notice = self.chat.last_system.clone();
+                        sound::play(Sound::Error);
                         self.waiting_login = false;
                     }
                 }
             }
         }
+        self.now = now;
+        self.poll_media();
         self.poll_voice(ctx, now);
+        self.poll_screen(ctx, now);
         // Profilkort hentes først når vi er inne i chatten, og aldri fra en eldre server.
         if self.connected
             && self.screen == Screen::Main
@@ -332,7 +489,12 @@ impl ChatApp {
                 egui::UserAttentionType::Informational,
             ));
         }
-        if self.screen == Screen::Main && self.reconnect && !self.connected && !self.connecting {
+        if self.screen == Screen::Main
+            && self.reconnect
+            && !self.connected
+            && !self.connecting
+            && self.identity_changed.is_none()
+        {
             if now - self.last_attempt > 3.0 {
                 self.start_connect();
             } else {
@@ -340,15 +502,22 @@ impl ChatApp {
             }
         }
         if !self.chat.typing_now(now).is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
     fn send_input(&mut self, ctx: &egui::Context) {
         let text = self.input.trim().to_string();
-        self.input.clear();
         self.focus_input = true;
         self.history_pos = None;
+        if !text.starts_with('/') && !text.is_empty() && !self.connected {
+            // Behold teksten i feltet, så den kan sendes når vi er inne igjen.
+            sound::play(Sound::Error);
+            self.chat
+                .system("Ikke koblet til. Meldingen står i feltet til forbindelsen er tilbake.");
+            return;
+        }
+        self.input.clear();
         if text.is_empty() {
             return;
         }
@@ -360,7 +529,12 @@ impl ChatApp {
         }
         let text = commands::emojify(&text);
         if text.starts_with('/') {
-            self.run_command(ctx, &text);
+            self.run_command(ctx, &text.replace('\n', " "));
+            return;
+        }
+        let text = text.replace('\n', &rust_chat::protocol::NEWLINE.to_string());
+        if let Some(line) = self.draft_line(&text) {
+            self.net.send(line);
             return;
         }
         match &self.chat.view {
@@ -382,26 +556,75 @@ impl ChatApp {
                 for line in commands::help_lines() {
                     self.chat.system(line);
                 }
-                self.chat.system("I appen: Ctrl+K hopper hvor som helst, og du kan dra bilder inn i vinduet.");
+                self.chat.system("I appen: Ctrl+K hopper hvor som helst, Ctrl+E åpner emojier, klistremerker og lydtavla. \
+                     Dra filer inn i vinduet for å dele dem, hold pekeren over en melding for å svare \
+                     eller reagere, og høyreklikk på personer og rom for flere valg. \
+                     Shift+Enter gir ny linje.");
             }
             "/tema" | "/theme" | "/fosfor" => {
                 let names: Vec<&str> = theme::PALETTES.iter().map(|p| p.name).collect();
-                match names.iter().find(|n| n.eq_ignore_ascii_case(arg)) {
-                    Some(name) => {
-                        self.set_phosphor(ctx, name);
-                        self.chat.system(format!("Tema: {name}"));
-                    }
-                    None => self.chat.system(format!("Velg et tema: /tema <{}>", names.join(", "))),
+                // Et navn, eller en hex-farge som gir en egen palett.
+                if theme::hex(arg).is_some() || names.iter().any(|n| n.eq_ignore_ascii_case(arg)) {
+                    self.set_phosphor(ctx, &arg.to_lowercase());
+                    self.chat.system(format!("Tema: {}", theme::p().name));
+                } else {
+                    self.chat.system(format!("Velg et tema: /tema <{}|#hex>", names.join(", ")));
                 }
             }
             "/tale" | "/voice" => match arg {
                 "av" | "slutt" | "forlat" | "off" | "leave" => self.leave_voice(),
                 _ => self.join_voice(),
             },
+            "/skjerm" | "/screen" => match arg.split_once(' ').unwrap_or((arg, "")) {
+                ("av" | "stopp" | "slutt" | "off" | "stop", _) => self.stop_share(true),
+                ("se" | "watch", name) if !name.trim().is_empty() => {
+                    let now = ctx.input(|i| i.time);
+                    self.watch_screen(name.trim().trim_start_matches('@'), now);
+                }
+                ("lukk" | "close", _) => self.close_screen(true),
+                _ => self.ask_share(),
+            },
+            "/lyd" | "/sound" => {
+                let v = match arg {
+                    "av" | "off" => Some(0),
+                    "på" | "on" => Some(sound::DEFAULT_VOLUME),
+                    _ => arg.trim_end_matches('%').parse::<u8>().ok().filter(|v| *v <= 100),
+                };
+                match v {
+                    Some(v) => {
+                        sound::set_volume(v);
+                        sound::play(Sound::Dm);
+                        self.chat.system(if v == 0 {
+                            "Lydene er av.".to_string()
+                        } else {
+                            format!("Lydene er på, volum {v} %.")
+                        });
+                    }
+                    None => self.chat.system(format!(
+                        "Volumet er {} %. Skriv /lyd <0-100>, /lyd av eller /lyd på.",
+                        sound::volume()
+                    )),
+                }
+            }
             "/demp" | "/mute" => {
                 self.toggle_mute();
                 let state = if self.voice.is_muted() { "dempet" } else { "på" };
                 self.chat.system(format!("Mikrofonen er {state}."));
+            }
+            "/ikon" => {
+                if crate::icon::ICONS.contains(&arg) {
+                    config::set_setting("ikon", arg);
+                    let data = std::sync::Arc::new(crate::icon::icon_data_for(arg));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(data)));
+                    self.chat.system(if cfg!(target_os = "macos") {
+                        "Nytt appikon. Det vises i Docken neste gang du starter appen."
+                    } else {
+                        "Nytt appikon."
+                    });
+                } else {
+                    let list = crate::icon::ICONS.join(", ");
+                    self.chat.system(format!("Velg et ikon: /ikon <{list}>"));
+                }
             }
             "/crt" => {
                 self.toggle_crt();
@@ -411,10 +634,21 @@ impl ChatApp {
             "/tegn" | "/draw" => self.chat.system(
                 "Tegnebrettet finnes foreløpig bare i terminalklienten (Åpne chat i terminalen.command).",
             ),
-            "/bilde" | "/image" if arg.is_empty() => {
-                self.chat.system("Skriv /bilde <fil>, eller dra en bildefil inn i vinduet.");
+            "/bilde" | "/image" | "/fil" | "/file" => {
+                if arg.is_empty() {
+                    self.attach_dialog();
+                } else {
+                    let path = arg.trim_matches(['\'', '"']).replace("\\ ", " ");
+                    self.share_file(std::path::Path::new(&path));
+                }
             }
-            "/bilde" | "/image" => self.send_image(arg),
+            "/emojier" => self.open_emojis(),
+            "/lydtavle" if arg.is_empty() => self.open_soundboard(),
+            "/søk" | "/search" if matches!(self.chat.view, View::Dm(_)) => {
+                if let View::Dm(peer) = &self.chat.view {
+                    self.net.send(format!("/søkdm {peer} {arg}"));
+                }
+            }
             "/emsg" => {
                 let Some((to, msg)) = arg.split_once(' ') else {
                     self.chat.system("Skriv /emsg <navn> <melding> for en ende-til-ende-kryptert melding.");
@@ -558,6 +792,133 @@ impl ChatApp {
     fn toggle_mute(&mut self) {
         let muted = !self.voice.is_muted();
         self.voice.set_muted(muted);
+        sound::play(if muted { Sound::Mute } else { Sound::Unmute });
+    }
+
+    /// Tilbake til rommet og samtalen vi var i før forbindelsen falt.
+    fn resume_room(&mut self) {
+        let Some((room, view)) = self.resume.take() else {
+            return;
+        };
+        if !room.is_empty() && room != rust_chat::hub::LOBBY {
+            self.net.send(format!("/join {room}"));
+        }
+        if let View::Dm(peer) = &view
+            && self.chat.logged_in.is_some()
+        {
+            self.net.send(format!("/dm {peer}"));
+        }
+        self.chat.view = view;
+    }
+
+    // ── Skjermdeling ───────────────────────────────────────────────
+
+    /// Åpner valget av skjerm. Delingen starter først når man bekrefter.
+    fn ask_share(&mut self) {
+        if self.share.is_some() {
+            return;
+        }
+        if !screen::supported() {
+            self.chat.system(
+                "Skjermdeling fra Linux støttes ikke ennå, men du kan se på andres skjerm.",
+            );
+        } else if self.chat.logged_in.is_none() {
+            self.chat
+                .system("Logg inn for å dele skjermen: /registrer <navn> <passord>");
+        } else if !screen::ensure_access() {
+            sound::play(Sound::Error);
+            self.chat.system(
+                "macOS slipper ikke appen til skjermen ennå. Slå på Rust Chat i \
+                 Systeminnstillinger → Personvern og sikkerhet → Skjermopptak, og start appen på nytt.",
+            );
+        } else {
+            let list = screen::displays();
+            if list.is_empty() {
+                self.chat.system("Fant ingen skjerm å dele.");
+            } else {
+                self.share_picker = Some(list);
+            }
+        }
+    }
+
+    fn start_share(&mut self, display: u32, now: f64) {
+        self.share_picker = None;
+        self.share = Some((Share::start(display, self.quality, self.net.sender()), now));
+        self.net.send("/skjerm");
+    }
+
+    fn stop_share(&mut self, tell: bool) {
+        if self.share.take().is_some() && tell {
+            self.net.send("/skjerm av");
+        }
+    }
+
+    fn watch_screen(&mut self, name: &str, now: f64) {
+        self.viewer.open(name);
+        self.watching = Some(Watching {
+            name: name.to_string(),
+            big: false,
+            since: now,
+            version: 0,
+            texture: None,
+        });
+        self.chat.view = View::Room;
+        self.net.send(format!("/skjerm se {name}"));
+    }
+
+    fn close_screen(&mut self, tell: bool) {
+        if self.watching.take().is_some() {
+            self.viewer.close();
+            if tell {
+                self.net.send("/skjerm lukk");
+            }
+        }
+    }
+
+    fn poll_screen(&mut self, ctx: &egui::Context, now: f64) {
+        let me = lower(self.chat.my_name());
+        let mine = self.chat.sharers.iter().find(|s| lower(&s.name) == me);
+        let viewers = mine.map(|s| s.viewers);
+        if let Some((share, since)) = &self.share {
+            share.set_viewers(viewers.unwrap_or(0));
+            if let Some(err) = share.take_error() {
+                self.stop_share(true);
+                sound::play(Sound::Error);
+                self.chat.system(format!("Skjermdeling: {err}"));
+            } else if viewers.is_none() && now - since > 3.0 {
+                // Serveren tok oss ut (byttet rom) eller sa nei.
+                self.stop_share(false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+        // Delingen ble stoppet og startet igjen så fort at vi ikke merket det:
+        // serveren har glemt at vi ser på, så spør på nytt.
+        if let Some(w) = &mut self.watching
+            && now - w.since > 1.5
+            && let Some(s) = self
+                .chat
+                .sharers
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&w.name))
+            && s.viewers == 0
+        {
+            w.since = now;
+            self.net.send(format!("/skjerm se {}", w.name));
+        }
+        // Den vi ser på sluttet å dele.
+        if let Some(w) = &self.watching
+            && now - w.since > 1.5
+            && !self
+                .chat
+                .sharers
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&w.name))
+        {
+            let name = w.name.clone();
+            self.close_screen(false);
+            self.chat.system(format!("{name} sluttet å dele skjermen."));
+        }
     }
 
     fn in_voice_list(&self) -> bool {
@@ -602,6 +963,11 @@ impl ChatApp {
             color: me.color.clone(),
             original: info.card,
             original_color: me.color.clone(),
+            // `RUST_CHAT_EDITOR_TAB=2` åpner en bestemt fane (til skjermbilder).
+            tab: std::env::var("RUST_CHAT_EDITOR_TAB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         });
     }
 
@@ -616,9 +982,10 @@ impl ChatApp {
     }
 
     fn set_phosphor(&mut self, ctx: &egui::Context, name: &str) {
-        theme::set_palette(name);
-        theme::apply(ctx);
-        config::set_setting("fosfor", name);
+        if theme::set_palette(name) {
+            theme::apply(ctx);
+            config::set_setting("fosfor", &theme::setting_value());
+        }
     }
 
     fn toggle_crt(&mut self) {
@@ -636,13 +1003,18 @@ impl ChatApp {
             return;
         }
         let auth = format!("/{verb} {} {}", self.name.trim(), self.password);
+        self.device = config::device(&self.server, self.name.trim());
         self.waiting_login = true;
+        self.resume = None;
         self.chat.last_system = None;
         self.notice = None;
         // Allerede koblet til samme server (f.eks. etter feil passord):
         // prøv igjen på samme tilkobling.
         if (self.connected || self.connecting) && with_port(&self.server) == self.connected_to {
             if self.connected {
+                if let Some(d) = self.device.take() {
+                    self.net.send(format!("/enhet {d}"));
+                }
                 self.net.send(auth);
             } else {
                 // Tilkoblingen er på vei: send når den er oppe.
@@ -656,6 +1028,7 @@ impl ChatApp {
 
     fn guest(&mut self) {
         self.pending_auth = None;
+        self.resume = None;
         self.screen = Screen::Main;
         self.reconnect = true;
         // Allerede koblet til riktig server: bare gå inn.
@@ -675,7 +1048,10 @@ impl ChatApp {
         dot_grid(ui.painter(), rect);
 
         let width = 640.0f32.min(rect.width() - 40.0);
-        let area = Rect::from_center_size(rect.center(), vec2(width, 470.0));
+        let other = ![PUBLIC_SERVER, LOCAL_SERVER].contains(&with_port(&self.server).as_str());
+        let height =
+            400.0 + if other { 26.0 } else { 0.0 } + if self.notice.is_some() { 44.0 } else { 0.0 };
+        let area = Rect::from_center_size(rect.center(), vec2(width, height));
         let mut ui = ui.new_child(UiBuilder::new().max_rect(area.shrink2(vec2(28.0, 26.0))));
         logo(&mut ui, 10.5);
         ui.add_space(12.0);
@@ -783,12 +1159,18 @@ impl ChatApp {
                 self.guest();
             }
         });
+        let mut trust = false;
         if let Some(n) = &self.notice {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("[feil]").color(c.err));
                 ui.label(RichText::new(n).color(c.err));
             });
+            trust = self.identity_changed.is_some()
+                && tbtn(&mut ui, "stol på den nye serveren", false).clicked();
+        }
+        if trust {
+            self.trust_new_identity();
         }
         theme::frame_title(
             ui.painter(),
@@ -824,7 +1206,24 @@ impl ChatApp {
         if self.reconnect && !self.connected {
             self.offline_banner(ui);
         }
+        if self.share.is_some() {
+            self.sharing_banner(ui);
+        }
         self.hint_bar(ui);
+        let big = self.watching.as_ref().is_some_and(|w| w.big) && self.chat.view == View::Room;
+        if big {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(c.bg)
+                        .inner_margin(Margin::symmetric(10, 12)),
+                )
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    self.screen_view(ui, rect);
+                });
+            return;
+        }
         self.sidebar(ui);
         match self.chat.view.clone() {
             View::Room => self.members(ui),
@@ -849,7 +1248,8 @@ impl ChatApp {
     fn offline_banner(&mut self, ui: &mut egui::Ui) {
         let c = p();
         let now = ui.input(|i| i.time);
-        let (mut retry, mut change) = (false, false);
+        let (mut retry, mut change, mut trust) = (false, false, false);
+        let changed = self.identity_changed.is_some();
         egui::Panel::top("offline")
             .show_separator_line(false)
             .frame(
@@ -859,6 +1259,7 @@ impl ChatApp {
             )
             .show(ui, |ui| {
                 let text = match &self.last_error {
+                    Some(err) if changed => format!("[!] {err}"),
                     Some(err) => {
                         let wait = (3.0 - (now - self.last_attempt)).max(0.0).ceil();
                         let when = if self.connecting {
@@ -873,7 +1274,11 @@ impl ChatApp {
                 // Knappene først (til høyre), teksten bryter i plassen som er igjen.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     change = tbtn(ui, "bytt server", false).clicked();
-                    retry = tbtn(ui, "prøv nå", false).clicked();
+                    if changed {
+                        trust = tbtn(ui, "stol på den nye serveren", false).clicked();
+                    } else {
+                        retry = tbtn(ui, "prøv nå", false).clicked();
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let label =
                             ui.add(egui::Label::new(RichText::new(text).color(c.err)).wrap());
@@ -883,6 +1288,9 @@ impl ChatApp {
                     });
                 });
             });
+        if trust {
+            self.trust_new_identity();
+        }
         if retry && !self.connecting {
             self.start_connect();
         }
@@ -891,6 +1299,264 @@ impl ChatApp {
             self.screen = Screen::Login;
             self.notice = self.last_error.as_deref().map(friendly_error);
             self.net.disconnect();
+        }
+    }
+
+    /// Stripe øverst så lenge skjermen din deles: hvem ser på, og stopp.
+    fn sharing_banner(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let me = lower(self.chat.my_name());
+        let viewers = self
+            .chat
+            .sharers
+            .iter()
+            .find(|s| lower(&s.name) == me)
+            .map_or(0, |s| s.viewers);
+        let mut stop = false;
+        egui::Panel::top("sharing")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::alpha(c.hot, 46))
+                    .inner_margin(Margin::symmetric(14, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").color(c.err));
+                    ui.label(
+                        RichText::new(format!("du deler skjermen med #{}", self.chat.room))
+                            .color(c.text),
+                    );
+                    let who = match viewers {
+                        0 => "ingen ser på ennå".to_string(),
+                        1 => "1 ser på".to_string(),
+                        n => format!("{n} ser på"),
+                    };
+                    ui.label(RichText::new(format!("· {who}")).color(c.dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        stop = tbtn(ui, "stopp deling", true).clicked();
+                    });
+                });
+            });
+        if stop {
+            self.stop_share(true);
+        }
+    }
+
+    /// Skjermen vi ser på, tegnet i `rect` med riktig sideforhold.
+    fn screen_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let c = p();
+        let now = ui.input(|i| i.time);
+        let Some(w) = &mut self.watching else { return };
+        // Teksturen oppdateres bare når det har kommet noe nytt.
+        let (size, image) = self
+            .viewer
+            .with(&w.name, |cv| {
+                let fresh = cv.version != w.version && cv.w > 0;
+                w.version = cv.version;
+                let img =
+                    fresh.then(|| egui::ColorImage::from_rgba_unmultiplied([cv.w, cv.h], &cv.rgba));
+                ((cv.w, cv.h), img)
+            })
+            .unwrap_or(((0, 0), None));
+        if let Some(img) = image {
+            match &mut w.texture {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    w.texture = Some(ui.ctx().load_texture(
+                        "delt-skjerm",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        ui.painter().rect_filled(rect, 4, c.panel);
+        let bar = 30.0;
+        let area = Rect::from_min_max(
+            rect.min + vec2(8.0, 14.0),
+            pos2(rect.right() - 8.0, rect.bottom() - bar),
+        );
+        if let Some(t) = &w.texture {
+            let [tw, th] = t.resolution();
+            let k = (area.width() / tw as f32).min(area.height() / th as f32);
+            let fit = Rect::from_center_size(area.center(), vec2(tw as f32 * k, th as f32 * k));
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().image(t.id(), fit, uv, Color32::WHITE);
+        } else {
+            let text = if now - w.since > 6.0 {
+                "venter på bildet … den som deler har kanskje en treg linje"
+            } else {
+                "henter skjermen …"
+            };
+            ui.painter().text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                mono(13.0),
+                c.dim,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        }
+        let name = w.name.clone();
+        let big = w.big;
+        let mut close = false;
+        let mut toggle = false;
+        let buttons = Rect::from_min_max(
+            pos2(rect.left() + 10.0, rect.bottom() - bar + 3.0),
+            pos2(rect.right() - 10.0, rect.bottom() - 3.0),
+        );
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(buttons)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        close |= tbtn(&mut row, "lukk", false).clicked();
+        toggle |= tbtn(&mut row, if big { "mindre" } else { "større" }, big).clicked();
+        if size.0 > 0 {
+            row.label(
+                RichText::new(format!("{}×{}", size.0, size.1))
+                    .small()
+                    .color(c.faint),
+            );
+        }
+        theme::frame_title(
+            ui.painter(),
+            rect,
+            &format!("skjerm // {name}"),
+            if big { "esc gjør mindre" } else { "" },
+            true,
+        );
+        if big && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            toggle = true;
+        }
+        if toggle && let Some(w) = &mut self.watching {
+            w.big = !big;
+        }
+        if close {
+            self.close_screen(true);
+        }
+    }
+
+    /// Skjermdeling i rommet: hvem som deler, og knappen for å dele selv.
+    fn screen_box(&mut self, ui: &mut egui::Ui) {
+        let c = p();
+        let sharers = self.chat.sharers.clone();
+        let me = lower(self.chat.my_name());
+        let sharing = self.share.is_some();
+        let right = if sharers.is_empty() {
+            String::new()
+        } else {
+            sharers.len().to_string()
+        };
+        let (mut watch, mut close, mut share, mut stop) = (None, false, false, false);
+        boxed(
+            ui,
+            "skjerm",
+            &right,
+            sharing || self.watching.is_some(),
+            |ui| {
+                for s in &sharers {
+                    let mine = lower(&s.name) == me;
+                    let open = self
+                        .watching
+                        .as_ref()
+                        .is_some_and(|w| w.name.eq_ignore_ascii_case(&s.name));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("▣").color(c.ok));
+                        ui.label(RichText::new(&s.name).color(theme::named(&s.color)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if mine {
+                                ui.label(
+                                    RichText::new(format!("{} ser på", s.viewers))
+                                        .small()
+                                        .color(c.dim),
+                                );
+                            } else if open {
+                                close = tbtn(ui, "lukk", true).clicked();
+                            } else if tbtn(ui, "se på", false).clicked() {
+                                watch = Some(s.name.clone());
+                            }
+                        });
+                    });
+                }
+                if sharing {
+                    stop = tbtn(ui, "stopp deling", true).clicked();
+                } else {
+                    share = tbtn(ui, "del skjermen", false).clicked();
+                }
+            },
+        );
+        if let Some(name) = watch {
+            let now = ui.input(|i| i.time);
+            self.watch_screen(&name, now);
+        }
+        if close {
+            self.close_screen(true);
+        }
+        if share {
+            self.ask_share();
+        }
+        if stop {
+            self.stop_share(true);
+        }
+    }
+
+    /// Velg skjerm og bekreft. Sier tydelig hvem som får se.
+    fn share_modal(&mut self, ctx: &egui::Context) {
+        let Some(list) = self.share_picker.clone() else {
+            return;
+        };
+        let c = p();
+        let now = ctx.input(|i| i.time);
+        let (mut pick, mut cancel) = (None, false);
+        let resp = egui::Modal::new(Id::unique("share"))
+            .frame(egui::Frame::NONE.fill(c.panel).inner_margin(24))
+            .backdrop_color(theme::backdrop())
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Alle i #{} kan se skjermen din, også varsler og passord som vises. \
+                         Du ser hele tiden hvor mange som ser på.",
+                        self.chat.room
+                    ))
+                    .color(c.text),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (q, name, _) in screen::Quality::ALL {
+                        if tbtn(ui, name, self.quality == q).clicked() {
+                            self.quality = q;
+                        }
+                    }
+                });
+                let hint = screen::Quality::ALL.iter().find(|q| q.0 == self.quality);
+                ui.label(
+                    RichText::new(hint.map_or("", |q| q.2))
+                        .small()
+                        .color(c.faint),
+                );
+                ui.add_space(10.0);
+                for d in &list {
+                    if row(ui, false, |ui| {
+                        ui.label(RichText::new("▣").color(c.accent));
+                        ui.label(RichText::new(&d.label).color(c.text));
+                    })
+                    .clicked()
+                    {
+                        pick = Some(d.id);
+                    }
+                }
+                ui.add_space(12.0);
+                cancel = tbtn(ui, "avbryt", false).clicked();
+                let rect = ui.min_rect().expand(16.0);
+                theme::frame_title(ui.painter(), rect, "del skjermen", "velg skjerm", true);
+            });
+        if let Some(id) = pick {
+            self.start_share(id, now);
+        } else if cancel || resp.should_close() {
+            self.share_picker = None;
         }
     }
 
@@ -923,6 +1589,20 @@ impl ChatApp {
                         ui.label(RichText::new(format!("{what}  ")).small().color(c.dim));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let vol = sound::volume();
+                        let txt = if vol > 0 { "lyd på" } else { "lyd av" };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(txt).small().color(c.dim))
+                                    .frame(false),
+                            )
+                            .on_hover_text(format!("varsler og lyder: {vol} % (/lyd 0-100)"))
+                            .clicked()
+                        {
+                            sound::set_volume(if vol > 0 { 0 } else { sound::DEFAULT_VOLUME });
+                            sound::play(Sound::Dm);
+                        }
+                        ui.label(RichText::new("·").small().color(c.faint));
                         let crt = if theme::crt() { "crt på" } else { "crt av" };
                         if ui
                             .add(
@@ -934,32 +1614,21 @@ impl ChatApp {
                             self.toggle_crt();
                         }
                         ui.label(RichText::new("·").small().color(c.faint));
-                        let names: Vec<&str> = theme::PALETTES.iter().map(|p| p.name).collect();
-                        for name in names.into_iter().rev() {
-                            let sel = c.name == name;
-                            let col = theme::PALETTES
-                                .iter()
-                                .find(|p| p.name == name)
-                                .map_or(c.dim, |p| p.accent);
-                            let txt = if sel {
-                                format!("[{name}]")
-                            } else {
-                                name.to_string()
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(txt).small().color(if sel {
-                                        col
-                                    } else {
-                                        c.faint
-                                    }))
-                                    .frame(false),
+                        // Mange paletter: vis gjeldende, og et klikk går til neste.
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("[{}]", c.name))
+                                        .small()
+                                        .color(c.accent),
                                 )
-                                .on_hover_text("fosforfarge")
-                                .clicked()
-                            {
-                                self.set_phosphor(ui.ctx(), name);
-                            }
+                                .frame(false),
+                            )
+                            .on_hover_text("fosforfarge: klikk for neste (/fosfor navn eller #hex)")
+                            .clicked()
+                        {
+                            let next = theme::next_palette_name();
+                            self.set_phosphor(ui.ctx(), &next);
                         }
                         ui.label(RichText::new("fosfor").small().color(c.faint));
                     });
@@ -996,6 +1665,8 @@ impl ChatApp {
                         ui.add_space(8.0);
                         self.voice_box(ui);
                         ui.add_space(8.0);
+                        self.screen_box(ui);
+                        ui.add_space(8.0);
                         self.dms_box(ui);
                     });
             });
@@ -1006,16 +1677,20 @@ impl ChatApp {
         let rooms = self.chat.rooms.clone();
         let mut join = None;
         let mut plus = false;
+        let mut act: Option<String> = None;
         boxed(ui, "kanaler", "^K +", self.chat.view == View::Room, |ui| {
             for r in &rooms {
                 let selected = self.chat.view == View::Room && r.name == self.chat.room;
                 let resp = row(ui, selected, |ui| {
                     ui.label(RichText::new(if selected { "▶" } else { " " }).color(c.accent));
-                    ui.label(RichText::new(format!("#{}", r.name)).color(if selected {
-                        c.accent
-                    } else {
-                        c.text
-                    }));
+                    let mark = if r.private { "◆" } else { "#" };
+                    ui.label(
+                        RichText::new(format!("{mark}{}", r.name)).color(if selected {
+                            c.accent
+                        } else {
+                            c.text
+                        }),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if r.users > 0 {
                             ui.label(RichText::new(r.users.to_string()).color(c.faint));
@@ -1024,6 +1699,24 @@ impl ChatApp {
                 });
                 if resp.clicked() {
                     join = Some(r.name.clone());
+                }
+                if selected {
+                    resp.context_menu(|ui| {
+                        let mut item = |ui: &mut egui::Ui, text: &str, cmd: &str| {
+                            if ui.button(text).clicked() {
+                                act = Some(cmd.to_string());
+                                ui.close();
+                            }
+                        };
+                        item(ui, "søk i rommet", "/søk ");
+                        item(ui, "festede meldinger", "/festet");
+                        if self.chat.moderates() {
+                            ui.separator();
+                            item(ui, "endre emnet", "/emne ");
+                            item(ui, "gjør privat eller åpent", "/privat");
+                            item(ui, "inviter noen", "/inviter ");
+                        }
+                    });
                 }
             }
             if row(ui, false, |ui| {
@@ -1035,6 +1728,16 @@ impl ChatApp {
                 plus = true;
             }
         });
+        if let Some(cmd) = act {
+            if cmd.ends_with(' ') {
+                // Trenger mer tekst: la brukeren skrive ferdig.
+                self.input = cmd;
+                self.chat.view = View::Room;
+                self.focus_input = true;
+            } else {
+                self.net.send(cmd);
+            }
+        }
         if let Some(r) = join {
             if r != self.chat.room {
                 self.net.send(format!("/join {r}"));
@@ -1063,12 +1766,14 @@ impl ChatApp {
             members.len().to_string()
         };
         let (mut join, mut leave, mut mute, mut deaf) = (false, false, false, false);
+        let mut board = false;
         boxed(ui, &title, &right, active, |ui| {
             if members.is_empty() {
                 ui.label(RichText::new("  ingen snakker her").color(c.faint));
             }
             for m in &members {
                 let mine = m.name.eq_ignore_ascii_case(&me);
+                let mut menu = None;
                 let speaking = if mine {
                     self.voice.me_speaking()
                 } else {
@@ -1085,11 +1790,42 @@ impl ChatApp {
                     };
                     ui.label(RichText::new(mark).color(color));
                     let name = RichText::new(&m.name).color(theme::named(&m.color));
-                    ui.label(if speaking { name.strong() } else { name });
+                    let name = if speaking { name.strong() } else { name };
+                    let r = ui.add(egui::Label::new(name).sense(Sense::click()));
+                    if !mine {
+                        menu = Some(
+                            r.on_hover_text("klikk for lydstyrke")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand),
+                        );
+                        let gain = self.voice.gain(&m.name);
+                        if (gain - 1.0).abs() > 0.01 {
+                            let text = format!("{:.0} %", gain * 100.0);
+                            ui.label(RichText::new(text).small().color(c.dim));
+                        }
+                    }
                     if speaking {
                         ui.label(RichText::new("snakker").small().color(c.ok));
                     }
                 });
+                if let Some(r) = menu {
+                    egui::Popup::menu(&r)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            let mut v = self.voice.gain(&m.name) * 100.0;
+                            ui.label(RichText::new(format!("lydstyrke for {}", m.name)).small());
+                            let s = egui::Slider::new(&mut v, 0.0..=200.0)
+                                .suffix(" %")
+                                .fixed_decimals(0);
+                            let r = ui.add(s);
+                            if r.changed() {
+                                self.voice.set_gain(&m.name, v / 100.0);
+                            }
+                            if r.drag_stopped() || r.lost_focus() {
+                                let all = serde_json::to_string(&self.voice.gains());
+                                config::set_setting("stemmer", &all.unwrap_or_default());
+                            }
+                        });
+                }
             }
             ui.add_space(4.0);
             if active {
@@ -1122,6 +1858,9 @@ impl ChatApp {
                         .clicked();
                     let deafened = self.voice.is_deafened();
                     deaf = tbtn(ui, if deafened { "lyd på" } else { "lyd av" }, deafened).clicked();
+                    board = tbtn(ui, "lyder", false)
+                        .on_hover_text("lydtavla: alle i talekanalen hører den")
+                        .clicked();
                     leave = tbtn(ui, "forlat", false).clicked();
                 });
             } else if self.voice_starting {
@@ -1130,6 +1869,9 @@ impl ChatApp {
                 join = tbtn(ui, "bli med i tale", false).clicked();
             }
         });
+        if board {
+            self.open_soundboard();
+        }
         if join {
             self.join_voice();
         }
@@ -1315,6 +2057,7 @@ impl ChatApp {
                     .collect();
                 let mut open = None;
                 let n = users.len().to_string();
+                let mut act: Option<(String, String)> = None;
                 boxed(ui, "her nå", &n, false, |ui| {
                     for u in &users {
                         let info = self.chat.card(&u.name, &u.color);
@@ -1324,7 +2067,14 @@ impl ChatApp {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&u.name).color(theme::named(&u.color)));
+                                    ui.label(card::name_job(
+                                        &u.name,
+                                        &info.card.name_style,
+                                        theme::named(&u.color),
+                                        info.accent2(),
+                                        13.5,
+                                        None,
+                                    ));
                                     if u.name == rust_chat::bot::BOT_NAME {
                                         ui.label(RichText::new("[bot]").small().color(c.hot));
                                     } else if friend {
@@ -1339,10 +2089,61 @@ impl ChatApp {
                         if resp.clicked() {
                             open = Some(u.name.clone());
                         }
+                        let me = u.name.eq_ignore_ascii_case(self.chat.my_name());
+                        if me || u.name == rust_chat::bot::BOT_NAME {
+                            continue;
+                        }
+                        // Høyreklikk: det som gjelder denne personen.
+                        resp.context_menu(|ui| {
+                            let mut item = |ui: &mut egui::Ui, text: &str, cmd: &str| {
+                                if ui.button(text).clicked() {
+                                    act = Some((cmd.to_string(), u.name.clone()));
+                                    ui.close();
+                                }
+                            };
+                            item(ui, "send melding", "");
+                            item(ui, "nevn", "@");
+                            if !friend {
+                                item(ui, "legg til venn", "/venn");
+                            }
+                            if self.chat.logged_in.is_some() {
+                                let blocked = self.chat.blocked.contains(&lower(&u.name));
+                                if blocked {
+                                    item(ui, "opphev blokkering", "/opphevblokk");
+                                } else {
+                                    item(ui, "blokker", "/blokker");
+                                }
+                            }
+                            if self.chat.moderates() {
+                                ui.separator();
+                                item(ui, "stum i 10 minutter", "/stum");
+                                item(ui, "kast ut av rommet", "/kast");
+                            }
+                            if self.chat.admin {
+                                item(ui, "utesteng fra serveren", "/utesteng");
+                            }
+                        });
                     }
                 });
                 if let Some(n) = open {
                     self.show_card = Some(n);
+                }
+                match act {
+                    Some((cmd, name)) if cmd.is_empty() => self.open_dm(&name),
+                    Some((cmd, name)) if cmd == "@" => {
+                        self.input.push_str(&format!("@{name} "));
+                        self.focus_input = true;
+                    }
+                    // Utestenging er alvorlig: skriv linjen, men la mennesket trykke Enter.
+                    Some((cmd, name)) if cmd == "/utesteng" => {
+                        self.input = format!("{cmd} {name}");
+                        self.focus_input = true;
+                    }
+                    Some((cmd, name)) if cmd == "/stum" => {
+                        self.net.send(format!("/stum {name} 10"));
+                    }
+                    Some((cmd, name)) => self.net.send(format!("{cmd} {name}")),
+                    None => {}
                 }
                 if self.chat.game.is_some() {
                     ui.add_space(8.0);
@@ -1416,6 +2217,7 @@ impl ChatApp {
 
     fn chat_view(&mut self, ui: &mut egui::Ui, view: &View) {
         let c = p();
+        self.follow_place(view);
         let full = ui.max_rect();
         let (title, right) = match view {
             View::Dm(peer) => (
@@ -1423,7 +2225,13 @@ impl ChatApp {
                 "privat".to_string(),
             ),
             _ => (
-                format!("#{}", self.chat.room),
+                match self.chat.rooms.iter().find(|r| r.name == self.chat.room) {
+                    Some(r) if !r.topic.is_empty() => {
+                        let topic: String = r.topic.chars().take(60).collect();
+                        format!("#{} · {topic}", self.chat.room)
+                    }
+                    _ => format!("#{}", self.chat.room),
+                },
                 format!("{} her", {
                     let unique: std::collections::HashSet<_> =
                         self.chat.users.iter().map(|u| lower(&u.name)).collect();
@@ -1431,11 +2239,20 @@ impl ChatApp {
                 }),
             ),
         };
-        let input_h = 64.0;
-        let log_rect = Rect::from_min_max(
+        let lines = self.input.split('\n').count().clamp(1, 8);
+        let bar_h = if self.drafting() { 24.0 } else { 0.0 };
+        let input_h = 46.0 + 18.0 * lines as f32 + bar_h;
+        let mut log_rect = Rect::from_min_max(
             full.min + vec2(0.0, 6.0),
             pos2(full.right(), full.bottom() - input_h - 8.0),
         );
+        // En delt skjerm tar den øverste delen, og chatten fortsetter under.
+        if self.watching.is_some() && *view == View::Room {
+            let split = log_rect.top() + log_rect.height() * 0.62;
+            let top = Rect::from_min_max(log_rect.min, pos2(log_rect.right(), split));
+            self.screen_view(ui, top);
+            log_rect.min.y = split + 12.0;
+        }
         let input_rect = Rect::from_min_max(pos2(full.left(), full.bottom() - input_h), full.max);
 
         // Loggen.
@@ -1452,12 +2269,26 @@ impl ChatApp {
                 if msgs.is_empty() {
                     empty_state(ui, view);
                 }
-                messages::list(ui, msgs, &self.chat, &mut self.textures)
+                let mut older = false;
+                if *view == View::Room && self.chat.more && !msgs.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        let text = if self.chat.loading_older {
+                            "henter …"
+                        } else {
+                            "vis eldre meldinger"
+                        };
+                        older = tbtn(ui, text, false).clicked();
+                    });
+                }
+                let mut clicks = messages::list(ui, msgs, &self.chat, &mut self.social.log);
+                if older {
+                    clicks.push(messages::Click::Older);
+                }
+                clicks
             })
             .inner;
-        if let Some(name) = clicked {
-            self.show_card = Some(name);
-        }
+        self.handle_clicks(ui.ctx(), clicked, view);
+        self.transfer_box(ui, log_rect);
         theme::frame_title(ui.painter(), log_rect, &title, &right, true);
 
         // Inndatafeltet, som en ledetekst.
@@ -1510,7 +2341,7 @@ impl ChatApp {
                 } else if key(ui, Key::Escape) {
                     self.suggest_closed = Some(self.input.clone());
                 }
-            } else if !self.history.is_empty() {
+            } else if !self.history.is_empty() && !self.input.contains('\n') {
                 // Pil opp/ned blar i det du har sendt før.
                 if key(ui, Key::ArrowUp) {
                     let pos = self
@@ -1530,6 +2361,17 @@ impl ChatApp {
                 }
             }
         }
+        if has_focus && !self.modal_open() && self.drafting() && suggestions.is_empty() {
+            let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if esc {
+                self.clear_draft_target();
+            }
+        }
+        // Enter sender. Shift+Enter gir ny linje.
+        let send = has_focus
+            && apply.is_none()
+            && !self.modal_open()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if let Some((text, run)) = apply {
             self.input = text;
             self.suggest_sel = 0;
@@ -1551,12 +2393,22 @@ impl ChatApp {
         }
 
         let mut inp = ui.new_child(UiBuilder::new().max_rect(input_rect.shrink2(vec2(14.0, 14.0))));
+        self.draft_bar(&mut inp);
         let resp = inp
-            .horizontal(|ui| {
+            .horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new("›").font(mono(16.0)).color(c.accent));
+                let tip = "del en fil (eller dra den inn)";
+                if icon_btn(ui, "+", tip).clicked() {
+                    self.attach_dialog();
+                }
+                if icon_btn(ui, "☺", "emojier og klistremerker").clicked() {
+                    self.open_emojis();
+                }
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.input)
+                    egui::TextEdit::multiline(&mut self.input)
+                        .desired_rows(lines)
+                        .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .hint_text(
                             RichText::new(format!("melding til {place}, eller / for kommandoer"))
                                 .color(c.faint),
@@ -1564,7 +2416,7 @@ impl ChatApp {
                         .frame(egui::Frame::NONE)
                         .font(mono(14.5))
                         .desired_width(f32::INFINITY)
-                        .char_limit(1000)
+                        .char_limit(4000)
                         .lock_focus(true)
                         .id(input_id),
                 )
@@ -1576,7 +2428,10 @@ impl ChatApp {
             self.history_pos = None;
         }
         let focused = resp.has_focus();
-        let dots = ".".repeat(((now * 3.0) as usize) % 4);
+        let dots = match typing.as_slice() {
+            [one] => typing_mark(&self.chat.card(one, "").card.typing_style, now),
+            _ => typing_mark("", now),
+        };
         let right = if typing_line.is_empty() {
             String::new()
         } else {
@@ -1595,7 +2450,7 @@ impl ChatApp {
             self.last_typing = now;
             self.net.send("/typing");
         }
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        if send {
             self.send_input(ui.ctx());
         }
         if self.focus_input && !self.modal_open() {
@@ -1745,6 +2600,36 @@ impl ChatApp {
                 ),
                 "/banner" => (BANNERS.iter().map(|b| b.to_string()).collect(), true, false),
                 "/effekt" => (EFFECTS.iter().map(|b| b.to_string()).collect(), true, false),
+                "/ramme" => (FRAMES.iter().map(|b| b.to_string()).collect(), true, false),
+                "/navnestil" => (
+                    NAME_STYLES.iter().map(|b| b.to_string()).collect(),
+                    true,
+                    false,
+                ),
+                "/skrivestil" => (
+                    TYPING_STYLES.iter().map(|b| b.to_string()).collect(),
+                    true,
+                    false,
+                ),
+                "/ikon" => (
+                    crate::icon::ICONS.iter().map(|b| b.to_string()).collect(),
+                    true,
+                    false,
+                ),
+                "/lydtavle" | "/inngangslyd" => (
+                    self.chat
+                        .assets
+                        .iter()
+                        .filter(|a| a.kind == "lyd")
+                        .map(|a| a.name.clone())
+                        .collect(),
+                    true,
+                    false,
+                ),
+                "/kast" | "/inviter" | "/blokker" | "/utesteng" | "/fjern" => {
+                    (self.known_names(), false, false)
+                }
+                "/stum" => (self.known_names(), false, true),
                 "/farge" | "/aksent" => (
                     rust_chat::COLORS
                         .iter()
@@ -1825,7 +2710,13 @@ impl ChatApp {
         let row_h = 22.0;
         let first = self.suggest_sel.saturating_sub(MAX_ROWS - 1);
         let shown = items.len().min(MAX_ROWS);
-        let width = (input_rect.width() * 0.75).clamp(360.0, 640.0);
+        let longest = |f: fn(&Suggestion) -> &str, max: usize| {
+            let n = items.iter().map(|s| f(s).chars().count()).max();
+            n.unwrap_or(0).min(max) as f32
+        };
+        // Bred nok til den lengste kommandoen og den lengste forklaringen.
+        let need = 60.0 + (longest(|s| &s.label, 28) + 3.0) * 8.1 + longest(|s| &s.hint, 60) * 7.25;
+        let width = need.clamp(360.0, input_rect.width().max(360.0));
         let height = shown as f32 * row_h + 26.0;
         let rect = Rect::from_min_size(
             pos2(input_rect.left(), input_rect.top() - height - 8.0),
@@ -1907,7 +2798,11 @@ impl ChatApp {
     }
 
     fn modal_open(&self) -> bool {
-        self.show_card.is_some() || self.editor.is_some() || self.palette.is_some()
+        self.show_card.is_some()
+            || self.editor.is_some()
+            || self.palette.is_some()
+            || self.share_picker.is_some()
+            || self.social_open()
     }
 
     fn friends_view(&mut self, ui: &mut egui::Ui) {
@@ -2079,6 +2974,9 @@ impl ChatApp {
                 None => Some(Palette::default()),
             };
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&k(Key::E))) {
+            self.open_emojis();
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&k(Key::P))) {
             self.open_editor();
         }
@@ -2105,7 +3003,7 @@ impl ChatApp {
             let mine = name.eq_ignore_ascii_case(self.chat.my_name());
             let resp = egui::Modal::new(Id::unique("card"))
                 .frame(egui::Frame::NONE.inner_margin(10))
-                .backdrop_color(Color32::from_black_alpha(170))
+                .backdrop_color(theme::backdrop())
                 .show(ctx, |ui| {
                     ui.set_width(380.0);
                     if card::draw_card(ui, &info, 380.0) {
@@ -2122,6 +3020,17 @@ impl ChatApp {
                             self.open_dm(&info.name);
                         }
                         self.friend_button(ui, &info.name);
+                        if !mine && info.registered && self.chat.logged_in.is_some() {
+                            let blocked = self.chat.blocked.contains(&lower(&info.name));
+                            let (text, cmd) = if blocked {
+                                ("opphev blokkering", "opphevblokk")
+                            } else {
+                                ("blokker", "blokker")
+                            };
+                            if tbtn(ui, text, false).clicked() {
+                                self.net.send(format!("/{cmd} {}", info.name));
+                            }
+                        }
                     });
                 });
             if resp.should_close() {
@@ -2134,6 +3043,11 @@ impl ChatApp {
         }
         if self.palette.is_some() {
             self.palette_modal(ctx);
+        }
+        self.share_modal(ctx);
+        self.social_modals(ctx);
+        if let Some(banner) = self.editor_pick.take() {
+            self.pick_card_image(banner);
         }
         let _ = c;
     }
@@ -2176,6 +3090,16 @@ impl ChatApp {
                 action: Action::Dm(n),
             });
         }
+        items.push(Item {
+            kind: '>',
+            label: if self.share.is_some() {
+                "stopp skjermdeling".into()
+            } else {
+                "del skjermen".into()
+            },
+            hint: "/skjerm".into(),
+            action: Action::Share,
+        });
         items.push(Item {
             kind: '>',
             label: "venner".into(),
@@ -2252,6 +3176,8 @@ impl ChatApp {
             Action::Profile => self.open_editor(),
             Action::Phosphor(name) => self.set_phosphor(ctx, name),
             Action::Crt => self.toggle_crt(),
+            Action::Share if self.share.is_some() => self.stop_share(true),
+            Action::Share => self.ask_share(),
             Action::Logout => self.logout(),
         }
     }
@@ -2281,7 +3207,7 @@ impl ChatApp {
                 top: 18,
                 bottom: 12,
             }))
-            .backdrop_color(Color32::from_black_alpha(150))
+            .backdrop_color(theme::backdrop())
             .show(ctx, |ui| {
                 ui.set_width(520.0);
                 let r = ui
@@ -2362,6 +3288,7 @@ impl ChatApp {
         let guest = self.chat.logged_in.is_none();
         let mut close = false;
         let mut save = false;
+        let mut pick_req: Option<bool> = None;
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
@@ -2372,7 +3299,7 @@ impl ChatApp {
                 top: 24,
                 bottom: 18,
             }))
-            .backdrop_color(Color32::from_black_alpha(170))
+            .backdrop_color(theme::backdrop())
             .show(ctx, |ui| {
                 if guest {
                     ui.set_width(420.0);
@@ -2389,124 +3316,299 @@ impl ChatApp {
                     theme::frame_title(ui.painter(), rect, "rediger profil", "", true);
                     return;
                 }
+                let body_h = (ctx.content_rect().height() - 210.0).clamp(220.0, 420.0);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(400.0);
-                        prompt(
-                            ui,
-                            "status",
-                            &mut ed.card.status,
-                            "hva driver du med?",
-                            false,
-                        );
-                        ui.horizontal_top(|ui| {
-                            ui.label(RichText::new("om meg  ›").color(c.faint));
-                            ui.add(
-                                egui::TextEdit::multiline(&mut ed.card.bio)
-                                    .frame(egui::Frame::NONE)
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY)
-                                    .char_limit(rust_chat::protocol::MAX_BIO),
-                            );
-                        });
-                        ui.add_space(6.0);
-                        section(ui, "avatar");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            if pick(ui, ed.card.avatar.is_empty(), "Aa")
-                                .on_hover_text("initialer")
-                                .clicked()
+                        ui.set_width(420.0);
+                        ui.horizontal(|ui| {
+                            for (i, name) in ["utseende", "farger", "banner", "tekst"]
+                                .into_iter()
+                                .enumerate()
                             {
-                                ed.card.avatar.clear();
-                            }
-                            for e in AVATARS {
-                                if pick(ui, ed.card.avatar == e, e).clicked() {
-                                    ed.card.avatar = e.to_string();
+                                if tbtn(ui, name, ed.tab == i).clicked() {
+                                    ed.tab = i;
                                 }
                             }
                         });
-                        section(ui, "banner");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            let accent = theme::hex(&ed.card.accent)
-                                .unwrap_or_else(|| theme::named(&ed.color));
-                            for b in BANNERS {
-                                let (rect, r) =
-                                    ui.allocate_exact_size(vec2(72.0, 30.0), Sense::click());
-                                card::draw_banner(ui.painter(), rect, b, accent);
-                                let selected = ed.card.banner == b
-                                    || (ed.card.banner.is_empty() && b == "ren");
-                                let stroke = if selected {
-                                    Stroke::new(1.5, c.accent)
-                                } else {
-                                    Stroke::new(1.0, c.line)
-                                };
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    2,
-                                    stroke,
-                                    egui::StrokeKind::Outside,
-                                );
-                                if r.on_hover_text(b)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    ed.card.banner = b.to_string();
+                        ui.add_space(2.0);
+                        let accent =
+                            theme::hex(&ed.card.accent).unwrap_or_else(|| theme::named(&ed.color));
+                        let sample = CardInfo {
+                            name: me.name.clone(),
+                            color: ed.color.clone(),
+                            card: ed.card.clone(),
+                            registered: true,
+                            online: true,
+                        };
+                        egui::ScrollArea::vertical()
+                            .id_salt(("editor-tab", ed.tab))
+                            .max_height(body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(410.0);
+                                ui.set_min_height(body_h);
+                                match ed.tab {
+                                    0 => {
+                                        section(ui, "avatar");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            if pick(ui, ed.card.avatar.is_empty(), "Aa")
+                                                .on_hover_text("initialer")
+                                                .clicked()
+                                            {
+                                                ed.card.avatar.clear();
+                                            }
+                                            for e in AVATARS {
+                                                if pick(ui, ed.card.avatar == e, e).clicked() {
+                                                    ed.card.avatar = e.to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if tbtn(ui, "velg bilde …", false).clicked() {
+                                                pick_req = Some(false);
+                                            }
+                                            if !ed.card.avatar_file.is_empty()
+                                                && tbtn(ui, "fjern", false).clicked()
+                                            {
+                                                ed.card.avatar_file.clear();
+                                            }
+                                            if !ed.card.avatar_file.is_empty() {
+                                                ui.label(
+                                                    RichText::new("bilde valgt").small().color(c.ok),
+                                                );
+                                            }
+                                        });
+                                        section(ui, "ramme");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            for f in FRAMES {
+                                                let value = if f == "ingen" { "" } else { f };
+                                                let tile = CardInfo {
+                                                    card: Card {
+                                                        frame: value.to_string(),
+                                                        ..sample.card.clone()
+                                                    },
+                                                    ..sample.clone()
+                                                };
+                                                let sel = ed.card.frame == value;
+                                                if card::frame_tile(ui, &tile, f, sel).clicked() {
+                                                    ed.card.frame = value.to_string();
+                                                }
+                                            }
+                                        });
+                                        section(ui, "navnestil");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            for st in NAME_STYLES {
+                                                let value = if st == "ingen" { "" } else { st };
+                                                let sel = ed.card.name_style == value;
+                                                if card::name_tile(ui, &me.name, value, &sample, sel)
+                                                    .clicked()
+                                                {
+                                                    ed.card.name_style = value.to_string();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    1 => {
+                                        section(ui, "navnefarge");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                                            for (name, [r, g, b]) in rust_chat::COLORS {
+                                                let col = Color32::from_rgb(r, g, b);
+                                                let (rect, resp) = ui
+                                                    .allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                                                ui.painter().rect_filled(rect.shrink(3.0), 1, col);
+                                                if ed.color == name {
+                                                    ui.painter().rect_stroke(
+                                                        rect,
+                                                        2,
+                                                        Stroke::new(1.5, c.text),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                if resp.on_hover_text(name).clicked() {
+                                                    ed.color = name.to_string();
+                                                }
+                                            }
+                                        });
+                                        section(ui, "aksent");
+                                        ui.horizontal(|ui| {
+                                            let mut a = accent;
+                                            ui.label(RichText::new("aksent  ").color(c.faint));
+                                            if egui::color_picker::color_edit_button_srgba(
+                                                ui,
+                                                &mut a,
+                                                egui::color_picker::Alpha::Opaque,
+                                            )
+                                            .changed()
+                                            {
+                                                ed.card.accent = theme::to_hex(a);
+                                            }
+                                            if !ed.card.accent.is_empty()
+                                                && tbtn(ui, "nullstill", false).clicked()
+                                            {
+                                                ed.card.accent.clear();
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            let mut a2 = theme::hex(&ed.card.accent2).unwrap_or(accent);
+                                            ui.label(RichText::new("aksent 2").color(c.faint));
+                                            if egui::color_picker::color_edit_button_srgba(
+                                                ui,
+                                                &mut a2,
+                                                egui::color_picker::Alpha::Opaque,
+                                            )
+                                            .changed()
+                                            {
+                                                ed.card.accent2 = theme::to_hex(a2);
+                                            }
+                                            if !ed.card.accent2.is_empty()
+                                                && tbtn(ui, "fjern", false).clicked()
+                                            {
+                                                ed.card.accent2.clear();
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "aksent 2 gir en fargeovergang i kanten og tittelen på kortet.",
+                                            )
+                                            .small()
+                                            .color(c.faint),
+                                        );
+                                    }
+                                    2 => {
+                                        section(ui, "banner");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                            for b in BANNERS {
+                                                let (rect, r) = ui
+                                                    .allocate_exact_size(vec2(72.0, 30.0), Sense::click());
+                                                card::draw_banner(ui.painter(), rect, b, accent);
+                                                let selected = ed.card.banner == b
+                                                    || (ed.card.banner.is_empty() && b == "ren");
+                                                let stroke = if selected {
+                                                    Stroke::new(1.5, c.accent)
+                                                } else {
+                                                    Stroke::new(1.0, c.line)
+                                                };
+                                                ui.painter().rect_stroke(
+                                                    rect,
+                                                    2,
+                                                    stroke,
+                                                    egui::StrokeKind::Outside,
+                                                );
+                                                if r.on_hover_text(b)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    ed.card.banner = b.to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if tbtn(ui, "velg bilde …", false).clicked() {
+                                                pick_req = Some(true);
+                                            }
+                                            if !ed.card.banner_file.is_empty()
+                                                && tbtn(ui, "fjern", false).clicked()
+                                            {
+                                                ed.card.banner_file.clear();
+                                            }
+                                            if !ed.card.banner_file.is_empty() {
+                                                ui.label(
+                                                    RichText::new("bilde valgt").small().color(c.ok),
+                                                );
+                                            }
+                                        });
+                                        section(ui, "effekt");
+                                        ui.horizontal_wrapped(|ui| {
+                                            for e in EFFECTS {
+                                                let sel = ed.card.effect == e
+                                                    || (ed.card.effect.is_empty() && e == "ingen");
+                                                if tbtn(ui, e, sel).clicked() {
+                                                    ed.card.effect = if e == "ingen" {
+                                                        String::new()
+                                                    } else {
+                                                        e.to_string()
+                                                    };
+                                                }
+                                            }
+                                        });
+                                    }
+                                    _ => {
+                                        section(ui, "status");
+                                        prompt(
+                                            ui,
+                                            "status",
+                                            &mut ed.card.status,
+                                            "hva driver du med?",
+                                            false,
+                                        );
+                                        section(ui, "når du skriver");
+                                        let now = ui.input(|i| i.time);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for st in TYPING_STYLES {
+                                                let sel = ed.card.typing_style == st
+                                                    || (ed.card.typing_style.is_empty()
+                                                        && st == "ingen");
+                                                let mark = if sel {
+                                                    typing_mark(st, now)
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let name = if st == "ingen" { "prikker" } else { st };
+                                                if tbtn(ui, &format!("{name}{mark}"), sel).clicked() {
+                                                    ed.card.typing_style = st.to_string();
+                                                }
+                                            }
+                                        });
+                                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                                        section(ui, "inngangslyd i tale");
+                                        ui.horizontal_wrapped(|ui| {
+                                            let none = ed.card.entry_sound.is_empty();
+                                            if tbtn(ui, "ingen", none).clicked() {
+                                                ed.card.entry_sound.clear();
+                                            }
+                                            for a in self.chat.assets.iter().filter(|a| a.kind == "lyd") {
+                                                let sel = ed.card.entry_sound == a.name;
+                                                if tbtn(ui, &a.name, sel).clicked() {
+                                                    ed.card.entry_sound = a.name.clone();
+                                                    crate::media::play(&a.file);
+                                                }
+                                            }
+                                        });
+                                        section(ui, "om meg");
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut ed.card.bio)
+                                                .hint_text(RichText::new("fortell litt om deg selv").color(c.faint))
+                                                .desired_rows(7)
+                                                .desired_width(f32::INFINITY)
+                                                .char_limit(rust_chat::protocol::MAX_BIO),
+                                        );
+                                        let n = ed.card.bio.chars().count();
+                                        let max = rust_chat::protocol::MAX_BIO;
+                                        ui.with_layout(
+                                            Layout::top_down(Align::Max),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{n}/{max}"))
+                                                        .small()
+                                                        .color(if n + 20 >= max {
+                                                            c.hot
+                                                        } else {
+                                                            c.faint
+                                                        }),
+                                                );
+                                            },
+                                        );
+                                    }
                                 }
-                            }
-                        });
-                        section(ui, "effekt");
-                        ui.horizontal_wrapped(|ui| {
-                            for e in EFFECTS {
-                                let sel = ed.card.effect == e
-                                    || (ed.card.effect.is_empty() && e == "ingen");
-                                if tbtn(ui, e, sel).clicked() {
-                                    ed.card.effect = if e == "ingen" {
-                                        String::new()
-                                    } else {
-                                        e.to_string()
-                                    };
-                                }
-                            }
-                        });
-                        section(ui, "farge og aksent");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                            for (name, [r, g, b]) in rust_chat::COLORS {
-                                let col = Color32::from_rgb(r, g, b);
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                                ui.painter().rect_filled(rect.shrink(3.0), 1, col);
-                                if ed.color == name {
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        2,
-                                        Stroke::new(1.5, c.text),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if resp.on_hover_text(name).clicked() {
-                                    ed.color = name.to_string();
-                                }
-                            }
-                            ui.add_space(10.0);
-                            let mut accent = theme::hex(&ed.card.accent)
-                                .unwrap_or_else(|| theme::named(&ed.color));
-                            ui.label(RichText::new("aksent").color(c.faint));
-                            if egui::color_picker::color_edit_button_srgba(
-                                ui,
-                                &mut accent,
-                                egui::color_picker::Alpha::Opaque,
-                            )
-                            .changed()
-                            {
-                                ed.card.accent = theme::to_hex(accent);
-                            }
-                            if !ed.card.accent.is_empty() && tbtn(ui, "nullstill", false).clicked()
-                            {
-                                ed.card.accent.clear();
-                            }
-                        });
+                            });
                     });
                     ui.add_space(22.0);
                     ui.vertical(|ui| {
@@ -2519,9 +3621,20 @@ impl ChatApp {
                             registered: true,
                             online: true,
                         };
-                        if card::draw_card(ui, &preview, 340.0) {
-                            ui.ctx().request_repaint_after(Duration::from_millis(50));
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("editor-preview")
+                            .max_height(body_h)
+                            .auto_shrink([true, true])
+                            .show(ui, |ui| {
+                                ui.set_width(340.0);
+                                ui.set_min_height(body_h);
+                                // Litt luft så glød og avatarramme ikke klippes.
+                                ui.add_space(6.0);
+                                if card::draw_card(ui, &preview, 332.0) {
+                                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                                }
+                                ui.add_space(6.0);
+                            });
                     });
                 });
                 ui.add_space(16.0);
@@ -2537,6 +3650,9 @@ impl ChatApp {
                 let rect = ui.min_rect().expand2(vec2(22.0, 22.0));
                 theme::frame_title(ui.painter(), rect, "rediger profil", "esc lukker", true);
             });
+        if pick_req.is_some() {
+            self.editor_pick = pick_req;
+        }
         if save && let Some(ed) = &self.editor {
             let (cd, o) = (&ed.card, &ed.original);
             for (cmd, new, old) in [
@@ -2546,6 +3662,13 @@ impl ChatApp {
                 ("banner", &cd.banner, &o.banner),
                 ("aksent", &cd.accent, &o.accent),
                 ("effekt", &cd.effect, &o.effect),
+                ("ramme", &cd.frame, &o.frame),
+                ("navnestil", &cd.name_style, &o.name_style),
+                ("aksent2", &cd.accent2, &o.accent2),
+                ("skrivestil", &cd.typing_style, &o.typing_style),
+                ("inngangslyd", &cd.entry_sound, &o.entry_sound),
+                ("avatarbilde", &cd.avatar_file, &o.avatar_file),
+                ("bannerbilde", &cd.banner_file, &o.banner_file),
             ] {
                 if new != old {
                     self.net.send(format!("/{cmd} {}", new.trim()));
@@ -2640,6 +3763,30 @@ impl ChatApp {
             self.open_dm(&n);
         } else if view == "editor" {
             self.open_editor();
+        } else if let Some((how, at)) = view.split_once('@') {
+            // `pek@400x300` flytter pekeren, `klikk@400x300` klikker.
+            let (x, y) = at.split_once('x').unwrap_or((at, "0"));
+            let pos = pos2(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+            self.fake_input.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                if how == "klikk" {
+                    self.fake_input.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+        } else if view == "eldre" {
+            let at = self.chat.view.clone();
+            self.handle_clicks(ctx, vec![messages::Click::Older], &at);
+        } else if view == "velger" {
+            self.open_emojis();
+        } else if view == "lydtavle" {
+            self.open_soundboard();
+        } else if let Some(path) = view.strip_prefix("fil:") {
+            self.share_file(std::path::Path::new(path));
         } else if view == "palette" {
             self.palette = Some(Palette::default());
         } else if let Some(n) = view.strip_prefix("fosfor:") {
@@ -2649,6 +3796,15 @@ impl ChatApp {
             self.name = name.to_string();
             self.password = pw.to_string();
             self.submit_login();
+        } else if view == "del" {
+            // Deler den første skjermen uten å spørre (bare for testbildet).
+            if let Some(d) = screen::displays().first() {
+                self.start_share(d.id, ctx.input(|i| i.time));
+            }
+        } else if view == "stor" {
+            if let Some(w) = &mut self.watching {
+                w.big = true;
+            }
         } else if let Some(text) = view.strip_prefix("input:") {
             self.input = text.to_string();
             self.focus_input = true;
@@ -2660,6 +3816,10 @@ impl ChatApp {
 }
 
 impl eframe::App for ChatApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.fake_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
@@ -2682,13 +3842,27 @@ impl eframe::App for ChatApp {
                         .collect()
                 });
                 for path in dropped {
-                    self.send_image(&path.to_string_lossy());
+                    self.share_file(&path);
+                }
+                let pasted = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::PasteImage(img) => Some(img.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(img) = pasted
+                    && !self.modal_open()
+                {
+                    self.paste_image(&img);
                 }
                 self.main_ui(ui);
                 self.modals(&ctx);
             }
         }
-        theme::crt_overlay(&ctx);
+        // Skannlinjer gjør tekst på en delt skjerm og bilder uklare, så stor visning er ren.
+        if !self.watching.as_ref().is_some_and(|w| w.big) && !self.social.viewing_image() {
+            theme::crt_overlay(&ctx);
+        }
     }
 }
 
@@ -2907,6 +4081,9 @@ fn row(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(&mut egui::Ui)) -> eg
     };
     ui.painter()
         .set(bg, egui::Shape::rect_filled(rect, 2, fill));
+    if resp.clicked() {
+        sound::play(Sound::Click);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2933,7 +4110,38 @@ fn tbtn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
         mono(12.5),
         fg,
     );
+    if resp.clicked() {
+        sound::play(Sound::Click);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Den lille animasjonen bak «Kari skriver». Den som skriver velger stilen.
+fn typing_mark(style: &str, now: f64) -> String {
+    let frames: &[&str] = match style {
+        "slange" => &[" ~    ", " ~~   ", " ~~~  ", "  ~~~ ", "   ~~~", "    ~~"],
+        "puls" => &[" ·", " •", " ●", " •"],
+        "blokk" => &[" ▏", " ▎", " ▍", " ▌", " ▋", " ▊", " ▉", " █"],
+        "bølge" => &[" ▁▃▅", " ▃▅▃", " ▅▃▁", " ▃▁▃"],
+        "radar" => &[" ◜", " ◝", " ◞", " ◟"],
+        _ => &["", ".", "..", "..."],
+    };
+    frames[(now * 5.0) as usize % frames.len()].to_string()
+}
+
+/// Et lite tegn som knapp.
+fn icon_btn(ui: &mut egui::Ui, icon: &str, tip: &str) -> egui::Response {
+    let c = p();
+    let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(20.0), Sense::click());
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        mono(16.0),
+        if r.hovered() { c.accent } else { c.dim },
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
 }
 
 /// Den store hovedknappen: fylt fosforfarge med glød.
