@@ -23,6 +23,7 @@ use crate::screen::{self, Display, Share, Viewer};
 use crate::sound::{self, Sound};
 use crate::state::{Chat, Kind, View, lower};
 use crate::theme::{self, mono, p};
+use crate::varsel;
 use crate::voice::Voice;
 
 mod social;
@@ -68,7 +69,12 @@ struct Suggestion {
 }
 
 /// Kommandoer som bare finnes i appen.
-const APP_COMMANDS: [(&str, &str, &str); 7] = [
+const APP_COMMANDS: [(&str, &str, &str); 8] = [
+    (
+        "/varsler",
+        "<alle|nevninger|av>",
+        "når du får varsel fra systemet",
+    ),
     ("/fil", "", "del en fil (eller dra den inn i vinduet)"),
     (
         "/emojier",
@@ -178,6 +184,11 @@ pub struct ChatApp {
     social: social::Social,
     /// Tiden i dette bildet (sekunder).
     now: f64,
+    /// Når `now` ble lest. Skjult vindu har ingen egen klokke, så da regner vi videre herfra.
+    now_at: std::time::Instant,
+    /// Skal appen avsluttes på ordentlig når vinduet lukkes?
+    quitting: bool,
+    was_focused: bool,
     /// Profilredigeringen vil ha et bilde: `true` er banner, `false` avatar.
     editor_pick: Option<bool>,
     show_card: Option<String>,
@@ -208,6 +219,7 @@ impl ChatApp {
         theme::set_crt(config::setting("crt").as_deref() != Some("av"));
         theme::fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
+        varsel::start(&cc.egui_ctx);
         let voice = Voice::new();
         let viewer = Viewer::default();
         let net = Net::start(cc.egui_ctx.clone(), voice.clone(), viewer.clone());
@@ -257,6 +269,9 @@ impl ChatApp {
             last_typing: 0.0,
             social: Default::default(),
             now: 0.0,
+            now_at: std::time::Instant::now(),
+            quitting: false,
+            was_focused: true,
             editor_pick: None,
             show_card: None,
             editor: None,
@@ -307,8 +322,9 @@ impl ChatApp {
 
     /// Leser alt nettverkstråden har sendt siden sist.
     fn poll(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
+        let now = self.now + self.now_at.elapsed().as_secs_f64();
         let mut notify = false;
+        self.answer_notes(ctx);
         while let Ok(msg) = self.net.rx.try_recv() {
             match msg {
                 NetMsg::Connected(label) => {
@@ -434,7 +450,13 @@ impl ChatApp {
                         self.last_error = Some(reason);
                         continue;
                     }
-                    let focused = ctx.input(|i| i.focused);
+                    let focused = in_use(ctx);
+                    if let Some(note) = effect.note
+                        && !focused
+                        && self.screen == Screen::Main
+                    {
+                        self.show_note(&note);
+                    }
                     for s in effect.sounds {
                         // Vanlige meldinger er stille når du allerede ser på dem.
                         if s != Sound::Message || !focused || self.chat.view != View::Room {
@@ -472,7 +494,6 @@ impl ChatApp {
                 }
             }
         }
-        self.now = now;
         self.poll_media();
         self.poll_voice(ctx, now);
         self.poll_screen(ctx, now);
@@ -484,7 +505,16 @@ impl ChatApp {
         {
             self.net.send(cmd);
         }
-        if notify && !ctx.input(|i| i.focused) {
+        // Sies én gang; etterpå bare når man skriver /varsler.
+        if varsel::denied()
+            && self.screen == Screen::Main
+            && !self.chat.messages.is_empty()
+            && config::setting("varsler-tips").is_none()
+        {
+            config::set_setting("varsler-tips", "vist");
+            self.chat.system(varsel::DENIED_HELP);
+        }
+        if notify && !in_use(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
@@ -551,7 +581,22 @@ impl ChatApp {
         let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
         let arg = arg.trim();
         match cmd.to_lowercase().as_str() {
-            "/avslutt" | "/quit" | "/exit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "/avslutt" | "/quit" | "/exit" => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            "/varsler" => match arg {
+                "alle" | "nevninger" | "av" => {
+                    config::set_setting("varsler", arg);
+                    self.chat.system(format!("Varsler: {arg}."));
+                    if arg != "av" && varsel::denied() {
+                        self.chat.system(varsel::DENIED_HELP);
+                    }
+                }
+                _ => self.chat.system(
+                    "Skriv /varsler alle, nevninger (nevninger, private meldinger og venneforespørsler) eller av.",
+                ),
+            },
             "/hjelp" | "/help" => {
                 for line in commands::help_lines() {
                     self.chat.system(line);
@@ -2611,6 +2656,11 @@ impl ChatApp {
                     true,
                     false,
                 ),
+                "/varsler" => (
+                    ["alle", "nevninger", "av"].map(String::from).to_vec(),
+                    true,
+                    false,
+                ),
                 "/ikon" => (
                     crate::icon::ICONS.iter().map(|b| b.to_string()).collect(),
                     true,
@@ -3781,6 +3831,11 @@ impl ChatApp {
         } else if view == "eldre" {
             let at = self.chat.view.clone();
             self.handle_clicks(ctx, vec![messages::Click::Older], &at);
+        } else if view == "skjul" {
+            varsel::hide_app();
+        } else if view == "lukk" {
+            // Som den røde knappen: appen skal leve videre.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if view == "velger" {
             self.open_emojis();
         } else if view == "lydtavle" {
@@ -3815,14 +3870,115 @@ impl ChatApp {
     }
 }
 
+/// Ser brukeren på vinduet nå?
+fn in_use(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let v = i.viewport();
+        i.focused
+            && v.focused != Some(false)
+            && v.minimized != Some(true)
+            && v.visible() != Some(false)
+    })
+}
+
+impl ChatApp {
+    fn show_note(&self, note: &varsel::Note) {
+        let show = match config::setting("varsler").as_deref() {
+            Some("av") => false,
+            Some("alle") => true,
+            _ => note.personal,
+        };
+        if show && (self.shot.is_none() || std::env::var_os("RUST_CHAT_VARSEL_TEST").is_some()) {
+            varsel::show(note);
+        }
+    }
+
+    /// Svar skrevet rett i et varsel, og klikk på det.
+    fn answer_notes(&mut self, ctx: &egui::Context) {
+        use varsel::About;
+        for a in varsel::answers() {
+            let Some(text) = a.reply else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match a.about {
+                    About::Dm { name, .. } => self.open_dm(&name),
+                    About::Room { room, .. } => {
+                        if room != self.chat.room {
+                            self.net.send(format!("/join {room}"));
+                        }
+                        self.chat.view = View::Room;
+                    }
+                    About::Friends => self.chat.view = View::Friends,
+                }
+                continue;
+            };
+            let text = text
+                .trim()
+                .replace('\n', &rust_chat::protocol::NEWLINE.to_string());
+            if text.is_empty() {
+                continue;
+            }
+            if !self.connected || self.chat.me.is_none() {
+                // Si fra der brukeren ser det, så svaret ikke bare forsvinner.
+                varsel::show(&varsel::Note {
+                    title: "Svaret ble ikke sendt".into(),
+                    body: format!("Ingen forbindelse: {text}"),
+                    about: a.about,
+                    personal: true,
+                });
+                continue;
+            }
+            match a.about {
+                About::Dm { name, .. } => self.net.send(format!("/msg {name} {text}")),
+                About::Room { room, id } => {
+                    if room != self.chat.room {
+                        self.net.send(format!("/join {room}"));
+                    }
+                    self.net.send(format!("/svar {id} {text}"));
+                }
+                About::Friends => {}
+            }
+        }
+    }
+
+    /// Lukker man vinduet mens man er innlogget, lever appen videre og gir varsler.
+    /// Cmd+Q og /avslutt avslutter den.
+    fn keep_running(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && self.screen == Screen::Main
+            && varsel::hide_app()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+}
+
 impl eframe::App for ChatApp {
+    /// Kjører også når vinduet er skjult, så meldinger og varsler kommer fram.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().visible() != Some(false)) {
+            let time = ctx.input(|i| i.time);
+            // Ny tid bare når vinduet faktisk tegnes; ellers står den stille.
+            if time > self.now {
+                self.now = time;
+                self.now_at = std::time::Instant::now();
+            }
+        }
+        self.keep_running(ctx);
+        self.poll(ctx);
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         raw.events.append(&mut self.fake_input);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            varsel::clear();
+        }
+        self.was_focused = focused;
         self.screenshot(&ctx);
         self.shortcuts(&ctx);
         self.status_bar(ui);

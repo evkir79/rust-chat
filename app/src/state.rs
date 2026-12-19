@@ -11,6 +11,7 @@ use rust_chat::protocol::{
 
 use crate::card::CardInfo;
 use crate::sound::Sound;
+use crate::varsel::{About, Note};
 
 /// Så mange meldinger holdes i minnet per visning.
 const KEEP: usize = 3000;
@@ -51,6 +52,8 @@ pub enum View {
 pub struct Effect {
     /// Et varsel (nevning, DM, venneforespørsel).
     pub notify: bool,
+    /// Teksten til et varsel fra operativsystemet. Appen avgjør om det skal vises.
+    pub note: Option<Note>,
     /// Ny innloggingsnøkkel å huske (`Some(None)` = glem den).
     pub token: Option<Option<String>>,
     /// Linjer som skal sendes til serveren (krypterte meldinger som ventet på en nøkkel).
@@ -118,6 +121,8 @@ pub struct Chat {
     pub more: bool,
     /// Vi har spurt etter eldre meldinger og venter på svar.
     pub loading_older: bool,
+    /// Har vi fått vennelista siden innloggingen?
+    pub friends_known: bool,
 }
 
 pub fn lower(s: &str) -> String {
@@ -448,6 +453,30 @@ impl Chat {
                     }
                     let viewing = self.view == View::Dm(lower(&peer));
                     effect.notify = incoming && !viewing;
+                    if incoming {
+                        let sealed = matches!(
+                            msg.kind,
+                            Kind::Private {
+                                encrypted: true,
+                                ..
+                            }
+                        );
+                        // Innholdet i en kryptert melding skal ikke ligge i varslingssenteret.
+                        let body = if sealed {
+                            "Kryptert melding".into()
+                        } else {
+                            crate::messages::plain(&msg.text, 200)
+                        };
+                        effect.note = Some(Note {
+                            title: peer.clone(),
+                            body,
+                            about: About::Dm {
+                                name: peer.clone(),
+                                sealed,
+                            },
+                            personal: true,
+                        });
+                    }
                     effect.sounds.push(match (incoming, viewing) {
                         (false, _) => Sound::Sent,
                         (true, true) => Sound::Message,
@@ -470,6 +499,7 @@ impl Chat {
                 effect.device = device.map(|d| (name.clone(), d));
                 self.admin = admin;
                 self.logged_in = Some(name);
+                self.friends_known = false;
                 if token.is_some() {
                     effect.token = Some(token);
                 }
@@ -510,6 +540,14 @@ impl Chat {
             } => {
                 effect.notify = incoming.iter().any(|n| !self.incoming.contains(n));
                 if effect.notify {
+                    let new = incoming.iter().find(|n| !self.incoming.contains(n));
+                    // Den første lista etter innlogging er gamle forespørsler.
+                    effect.note = new.filter(|_| self.friends_known).map(|n| Note {
+                        title: n.clone(),
+                        body: "vil være venn med deg".into(),
+                        about: About::Friends,
+                        personal: true,
+                    });
                     effect.sounds.push(Sound::Request);
                 } else if friends.iter().any(|f| {
                     let known = self.friends.iter().find(|old| old.name == f.name);
@@ -525,6 +563,7 @@ impl Chat {
                         c.card.avatar = f.avatar.clone();
                     }
                 }
+                self.friends_known = true;
                 self.friends = friends;
                 self.incoming = incoming;
                 self.outgoing = outgoing;
@@ -568,6 +607,22 @@ impl Chat {
                         .from
                         .as_ref()
                         .is_some_and(|f| lower(&f.name) == lower(self.my_name()));
+                    if let (false, Some(from)) = (mine, &msg.from) {
+                        let body = if msg.image.is_some() {
+                            "sendte et bilde".into()
+                        } else {
+                            crate::messages::plain(&msg.text, 200)
+                        };
+                        effect.note = Some(Note {
+                            title: format!("{} i #{}", from.name, self.room),
+                            body,
+                            about: About::Room {
+                                room: self.room.clone(),
+                                id: msg.extra.id,
+                            },
+                            personal: msg.mention,
+                        });
+                    }
                     effect.sounds.push(match (mine, msg.mention) {
                         (true, _) => Sound::Sent,
                         (_, true) => Sound::Mention,
@@ -724,6 +779,8 @@ mod tests {
             0.0,
         );
         assert!(e.notify && c.messages[0].mention);
+        let note = e.note.unwrap();
+        assert!(note.personal && note.title == "kari i #lobby" && note.body == "hei @Even");
         assert_eq!(c.missing_cards().as_deref(), Some("/kort even kari"));
         assert_eq!(c.missing_cards(), None);
 

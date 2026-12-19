@@ -15,6 +15,7 @@ mod screen;
 mod sound;
 mod state;
 mod theme;
+mod varsel;
 mod voice;
 
 fn main() -> eframe::Result {

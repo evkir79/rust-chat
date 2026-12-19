@@ -1,6 +1,6 @@
 [package]
 name = "rust-chat-app"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Skrivebordsappen til rust-chat, laget med egui"
 
@@ -23,4 +23,13 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "io
 xcap = "0.10.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
 objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+
+# Varsler på Windows og Linux. Mac har egne, med svarfelt (se varsel.rs).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4"
