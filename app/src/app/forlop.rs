@@ -26,7 +26,10 @@ fn alone(name: &str) -> bool {
     if std::env::var("RUST_CHAT_FLOW").as_deref() == Ok(name) {
         return true;
     }
-    let dir = std::env::temp_dir().join(format!("rust-chat-forlop-{}-{name}", std::process::id()));
+    // Kolon er ikke lov i mappenavn på Windows.
+    let folder = name.replace("::", "-");
+    let dir =
+        std::env::temp_dir().join(format!("rust-chat-forlop-{}-{folder}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())

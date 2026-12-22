@@ -17,7 +17,7 @@ Last ned `rust-chat-server-linux-x64` fra Releases-siden på GitHub, og kopier d
 scp rust-chat-server-linux-x64 docs/rust-chat.service bruker@chat.example.com:
 ```
 
-Ryddig avslutning, grenser for tilkoblinger og `/serverinfo` finnes bare i utgaver nyere enn v0.7.1. Har du ikke laget en ny utgave ennå, må du gjøre det først (bytt versjonsnummer og dytt en `v*`-tag).
+Ryddig avslutning, grenser for tilkoblinger og `/serverinfo` finnes fra og med v0.8.0.
 
 På maskinen:
 
@@ -130,7 +130,7 @@ Klientene får beskjed om at serveren starter på nytt, og appen kobler seg til 
 
 ## Oppgradering og tilbakerulling
 
-Gjelder mellom v0.7.1 og nyere utgaver.
+Gjelder mellom v0.7.1 og v0.8.0 eller nyere.
 
 **Oppgradere:** serveren og appen kan byttes i hvilken rekkefølge som helst. Den gamle appen virker mot ny server, og den nye appen virker mot gammel server (kvitteringer, uleste per rom, invitasjonskoder og romvinduet kommer først når serveren er ny). Kontoer, meldinger, filer og serverens fingeravtrykk er de samme etterpå, og ingen må logge inn på nytt.
 
