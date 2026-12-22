@@ -12,6 +12,8 @@ pub const MAX_TOPIC: usize = 120;
 pub const MAX_ASSETS: usize = 600;
 pub const MAX_ASSETS_EACH: usize = 60;
 pub const MAX_ROOMS_EACH: usize = 20;
+/// Så mange invitasjonskoder kan et rom ha ute samtidig.
+pub const MAX_INVITES: usize = 10;
 
 /// Største fil per slag i [`crate::protocol::ASSET_KINDS`].
 pub fn max_size(kind: &str) -> u64 {
@@ -34,6 +36,39 @@ pub struct RoomMeta {
     /// Kontoer som slipper inn i et privat rom (små bokstaver). Eieren er alltid med.
     #[serde(default)]
     pub members: BTreeSet<String>,
+    /// Kontoer eieren har gjort til moderator (små bokstaver).
+    #[serde(default)]
+    pub moderators: BTreeSet<String>,
+    /// Kontoer som ikke får skrive i rommet, og til når (sekunder siden 1970).
+    #[serde(default)]
+    pub muted: BTreeMap<String, i64>,
+    /// Tatt ut av rommet. Slipper ikke inn igjen med en invitasjonskode.
+    #[serde(default)]
+    pub removed: BTreeSet<String>,
+    #[serde(default)]
+    pub invites: Vec<Invite>,
+    /// Siste nummer gitt til en kode. Brukes aldri om igjen, så et gammelt
+    /// vindu ikke kan trekke tilbake feil kode.
+    #[serde(default)]
+    pub last_invite: u32,
+}
+
+/// En invitasjonskode. Selve koden lagres aldri, bare et avtrykk av den.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Invite {
+    /// Nummeret eieren bruker for å trekke den tilbake.
+    pub id: u32,
+    /// SHA-256 av koden.
+    pub hash: String,
+    /// Sekunder siden 1970.
+    pub expires: i64,
+    pub uses_left: u32,
+}
+
+impl Invite {
+    pub fn alive(&self, now: i64) -> bool {
+        self.uses_left > 0 && self.expires > now
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -67,6 +102,13 @@ impl Shared {
             .and_then(|()| Ok(std::fs::rename(&tmp, path)?));
         if let Err(e) = result {
             eprintln!("[!] kunne ikke lagre {}: {e}", path.display());
+        }
+    }
+
+    /// Ber operativsystemet skrive filen til disken.
+    pub(crate) fn sync(&self) {
+        if let Some(path) = &self.path {
+            crate::accounts::sync_file(path);
         }
     }
 

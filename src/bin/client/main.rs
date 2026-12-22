@@ -8,8 +8,13 @@
 
 mod app;
 use rust_chat::commands;
+mod log;
 mod markup;
+mod select;
+#[cfg(test)]
+mod tests;
 mod theme;
+mod transfer;
 mod ui;
 
 use std::time::Duration;
@@ -110,6 +115,8 @@ enum AppEvent {
     Key(event::KeyEvent),
     Mouse(event::MouseEvent),
     Server(Option<String>), // None = serveren lukket tilkoblingen
+    Transfer(transfer::Update),
+    NewVersion(rust_chat::update::Update),
 }
 
 /// Hvor ofte skjermen tegnes på nytt for animasjoner.
@@ -179,7 +186,9 @@ async fn run_command(app: &mut App, writer: &mut Writer, text: &str) -> anyhow::
             None => app.system(format!("Velg et tema: /tema <{}>", theme::names())),
         },
         "/tale" | "/voice" => {
-            app.system("Talechat finnes i skrivebordsappen (Rust Chat). Her i terminalen er det bare tekst.");
+            app.system(
+                "Tale finnes i skrivebordsappen (Rust Chat). Her i terminalen er det bare tekst.",
+            );
         }
         "/tegn" | "/draw" => {
             app.canvas_open = !app.canvas_open;
@@ -241,6 +250,19 @@ async fn run_command(app: &mut App, writer: &mut Writer, text: &str) -> anyhow::
         "/hjelp" | "/help" => {
             for line in commands::help_lines() {
                 app.system(line);
+            }
+            for line in select::HELP {
+                app.system(line);
+            }
+        }
+        "/fil" | "/file" => {
+            if let Some(line) = app.share_file(arg) {
+                send(writer, &line).await?;
+            }
+        }
+        "/søk" | "/search" if app.view.is_some() => {
+            if let Some(peer) = app.view.clone() {
+                send(writer, &format!("/søkdm {peer} {arg}")).await?;
             }
         }
         "/nøkkel" | "/key" => {
@@ -310,6 +332,20 @@ async fn run(
         let _ = net_tx.send(AppEvent::Server(None));
     });
 
+    // Filoverføringer og versjonssjekken melder fra her.
+    let (side_tx, mut side_rx) = mpsc::unbounded_channel();
+    let updates = config::setting("oppdatering").as_deref() != Some("av")
+        && std::env::var_os("RUST_CHAT_TEST").is_none();
+    if updates {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            // Får vi ikke svar, sier vi ingenting; neste oppstart prøver igjen.
+            if let Ok(Some(u)) = rust_chat::update::check_client(env!("CARGO_PKG_VERSION")).await {
+                let _ = tx.send(AppEvent::NewVersion(u));
+            }
+        });
+    }
+
     // Tastatur og mus leses blokkerende, så de får sin egen tråd.
     std::thread::spawn(move || {
         loop {
@@ -347,11 +383,13 @@ async fn run(
             area = f.area();
             ui::draw(f, &app);
         })?;
+        app.after_draw();
         let ev = tokio::select! {
             ev = rx.recv() => match ev {
                 Some(ev) => ev,
                 None => break,
             },
+            Some(u) = side_rx.recv() => AppEvent::Transfer(u),
             _ = frames.tick() => continue,
         };
         match ev {
@@ -367,9 +405,20 @@ async fn run(
                 if let Some((account, device)) = effect.device {
                     config::set_device(&server_key, &account, &device);
                 }
+                if let Some((tag, ticket)) = effect.ticket {
+                    app.start_upload(&tag, ticket, &side_tx);
+                }
                 if let Some(name) = effect.key_for {
                     flush_pending(&mut app, &mut writer, &name).await?;
                 }
+            }
+            AppEvent::Transfer(u) => {
+                if let Some(line) = app.on_transfer(u) {
+                    send(&mut writer, &line).await?;
+                }
+            }
+            AppEvent::NewVersion(u) => {
+                app.system(format!("Ny versjon {} finnes: {}", u.version, u.download));
             }
             AppEvent::Server(None) => {
                 app.connected = false;
@@ -380,8 +429,9 @@ async fn run(
                 let layout = ui::layout(area, &app);
                 let page = 3;
                 match m.kind {
-                    M::ScrollUp => app.scroll = (app.scroll + page).min(app.max_scroll.get()),
-                    M::ScrollDown => app.scroll = app.scroll.saturating_sub(page),
+                    M::ScrollUp => app.scroll_up(page),
+                    M::ScrollDown => app.scroll_down(page),
+                    M::Down(MouseButton::Left) if app.click_log(layout.log, m.column, m.row) => {}
                     M::Down(button) | M::Drag(button) => {
                         let erase = button == MouseButton::Right;
                         if let Some(cell) = layout
@@ -413,11 +463,41 @@ async fn run(
                     M::Up(_) => last_pixel = None,
                     _ => {}
                 }
+                if matches!(m.kind, M::ScrollUp)
+                    && let Some(line) = app.want_older()
+                {
+                    send(&mut writer, &line).await?;
+                }
             }
             AppEvent::Key(key) if key.kind == KeyEventKind::Press => {
                 if app.in_intro() {
                     app.intro_done = true; // en tast hopper over animasjonen
                     continue;
+                }
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    break;
+                }
+                // Valgt melding og søkefeltet tar tastene sine først.
+                match app.select_key(key) {
+                    select::Key::Ignored => {}
+                    select::Key::Used => {
+                        if let Some(line) = app.want_older() {
+                            send(&mut writer, &line).await?;
+                        }
+                        continue;
+                    }
+                    select::Key::Send(line) => {
+                        send(&mut writer, &line).await?;
+                        continue;
+                    }
+                    select::Key::Copy(text) => {
+                        transfer::copy(text, &side_tx);
+                        continue;
+                    }
+                    select::Key::Download(file) => {
+                        app.start_download(&file, &side_tx);
+                        continue;
+                    }
                 }
                 let board = app.input.is_empty() && app.my_turn();
                 // Kommandomenyen tar piltastene, Tab, Enter og Esc mens den er åpen.
@@ -458,12 +538,8 @@ async fn run(
                 let half_page = (area.height / 3).max(3) as usize;
                 match key.code {
                     KeyCode::Esc if app.canvas_open => app.canvas_open = false,
-                    KeyCode::Esc if app.view.is_some() => {
-                        app.view = None;
-                        app.scroll = 0;
-                    }
+                    KeyCode::Esc if app.view.is_some() => app.close_view(),
                     KeyCode::Esc => break,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Enter if board => {
                         send(&mut writer, &format!("/ttt {}", app.game_cursor + 1)).await?;
                     }
@@ -471,6 +547,8 @@ async fn run(
                         let text = app.take_input();
                         set_title(0);
                         app.scroll = 0;
+                        // Sender man noe, vil man se loggen igjen.
+                        app.found = None;
                         if text.is_empty() {
                         } else if !app.connected {
                             app.system("Ikke tilkoblet.");
@@ -484,6 +562,10 @@ async fn run(
                             }
                             if let Flow::Quit = run_command(&mut app, &mut writer, &text).await? {
                                 break;
+                            }
+                        } else if app.draft.is_some() {
+                            if let Some(line) = app.submit_draft(&text) {
+                                send(&mut writer, &line).await?;
                             }
                         } else if let Some(peer) = app.view.clone() {
                             // I en åpen samtale går meldingen bare til den andre.
@@ -503,11 +585,9 @@ async fn run(
                     KeyCode::Down if board => app.move_game_cursor(0, 1),
                     KeyCode::Up => app.history_step(true),
                     KeyCode::Down => app.history_step(false),
-                    KeyCode::PageUp => {
-                        app.scroll = (app.scroll + half_page).min(app.max_scroll.get());
-                    }
-                    KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(half_page),
-                    KeyCode::Home => app.scroll = app.max_scroll.get(),
+                    KeyCode::PageUp => app.scroll_up(half_page),
+                    KeyCode::PageDown => app.scroll_down(half_page),
+                    KeyCode::Home => app.scroll_up(usize::MAX),
                     KeyCode::End => app.scroll = 0,
                     KeyCode::Tab => app.complete(),
                     KeyCode::Backspace => app.backspace(),
@@ -523,133 +603,14 @@ async fn run(
                     }
                     _ => {}
                 }
+                if matches!(key.code, KeyCode::PageUp | KeyCode::Home)
+                    && let Some(line) = app.want_older()
+                {
+                    send(&mut writer, &line).await?;
+                }
             }
             AppEvent::Key(_) => {}
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-
-    fn render(app: &App, w: u16, h: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| ui::draw(f, app)).unwrap();
-        let buf = terminal.backend().buffer();
-        (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn demo_app() -> App {
-        use rust_chat::protocol::{Event as E, RoomInfo, now};
-        let p = |name: &str, color: &str| rust_chat::Profile {
-            name: name.into(),
-            color: color.into(),
-        };
-        let mut app = App::new("127.0.0.1:8080".into());
-        app.intro_done = true;
-        for e in [
-            E::Me {
-                profile: p("even", "blå"),
-                room: "lobby".into(),
-            },
-            E::Users {
-                users: vec![p("even", "blå"), p("kari", "rosa"), p("ola", "grønn")],
-            },
-            E::Rooms {
-                rooms: vec![
-                    RoomInfo {
-                        name: "lobby".into(),
-                        users: 3,
-                        ..Default::default()
-                    },
-                    RoomInfo {
-                        name: "spill".into(),
-                        users: 1,
-                        ..Default::default()
-                    },
-                ],
-            },
-            E::System {
-                text: "kari kom inn".into(),
-                ts: now(),
-            },
-            E::Chat {
-                from: p("kari", "rosa"),
-                text: "hei alle sammen! :fire:".into(),
-                ts: now(),
-                extra: Default::default(),
-            },
-            E::Chat {
-                from: p("even", "blå"),
-                text: "heisann **kari**".into(),
-                ts: now(),
-                extra: Default::default(),
-            },
-            E::Action {
-                from: p("ola", "grønn"),
-                text: "kaster 🎲 2d6: 3 + 4 = **7**".into(),
-                ts: now(),
-            },
-            E::Chat {
-                from: p("ola", "grønn"),
-                text: "@even se her".into(),
-                ts: now(),
-                extra: Default::default(),
-            },
-            E::Typing {
-                name: "kari".into(),
-            },
-        ] {
-            app.on_event(e, true);
-        }
-        app.input = "skriver…".into();
-        app
-    }
-
-    #[test]
-    fn draws_logo_messages_and_users() {
-        let screen = render(&demo_app(), 100, 30);
-        println!("{screen}");
-        assert!(screen.contains("██████╗ ██╗   ██╗"));
-        assert!(screen.contains("kari  hei alle sammen! :fire:"));
-        assert!(screen.contains("▸ even  heisann kari"));
-        assert!(screen.contains("✦ ola kaster"));
-        assert!(screen.contains("★ ola  @even se her"));
-        assert!(screen.contains("her (3)"));
-        assert!(screen.contains("▸ #lobby"));
-        assert!(screen.contains("● even (deg)"));
-        assert!(screen.contains("kari skriver"));
-        assert!(screen.contains("✎ even"));
-    }
-
-    #[test]
-    fn slash_opens_command_menu() {
-        let mut app = demo_app();
-        app.input = "/".into();
-        app.menu_index = 1;
-        let screen = render(&app, 100, 30);
-        println!("{screen}");
-        assert!(screen.contains("kommandoer"));
-        assert!(screen.contains("/msg <navn> <tekst>"));
-        assert!(screen.contains("privat melding"));
-        // Filtrering: /fa gir bare /farge.
-        app.input = "/fa".into();
-        assert_eq!(app.menu().len(), 1);
-        assert!(render(&app, 100, 30).contains("/farge <farge>"));
-    }
-
-    #[test]
-    fn small_terminal_uses_compact_logo() {
-        let screen = render(&demo_app(), 50, 14);
-        println!("{screen}");
-        assert!(screen.contains("▲ RUST CHAT"));
-        assert!(!screen.contains("██"));
-    }
 }

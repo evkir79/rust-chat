@@ -1,14 +1,15 @@
 //! Skjermdelingen i appen: fange og sende skjermen, og sette sammen andres.
 //!
 //! En egen tråd fanger skjermen, skalerer den ned og deler den i ruter. Bare
-//! ruter som har endret seg sendes, som JPEG. Køen til nettet er kort: er den
-//! full, venter rutene til neste runde med nyeste innhold. Slik synker bare
-//! bildefrekvensen på en treg linje, mens chat og tale går foran.
-//! Ser ingen på, fanges ingenting.
+//! ruter som har endret seg sendes, som JPEG, kodet på noen få tråder. Køen til
+//! nettet er kort: er den full, venter rutene til neste runde med nyeste
+//! innhold. På en treg linje synker først bildekvaliteten og så
+//! bildefrekvensen, mens chat og tale går foran. Står bildet stille, skjerpes
+//! det. Ser ingen på, fanges ingenting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use image::{RgbImage, RgbaImage};
@@ -21,39 +22,35 @@ use crate::net::NetSender;
 pub enum Quality {
     /// Full oppløsning og lite komprimering: kode og dokumenter.
     Sharp,
-    Balanced,
     /// Flere bilder i sekundet, lavere oppløsning: video og spill.
     Smooth,
 }
 
 impl Quality {
-    pub const ALL: [(Self, &str, &str); 3] = [
-        (Self::Sharp, "skarp", "best til tekst og kode"),
-        (Self::Balanced, "balansert", "passer til det meste"),
-        (Self::Smooth, "flytende", "best til video og spill"),
+    pub const ALL: [(Self, &str, &str); 2] = [
+        (Self::Sharp, "skarp tekst", "kode og dokumenter"),
+        (Self::Smooth, "jevn bevegelse", "spill og video"),
     ];
 
     /// Tiden mellom hver fangst.
     fn tick(self) -> Duration {
         Duration::from_millis(match self {
+            Self::Sharp => 66,
             Self::Smooth => 33,
-            _ => 100,
         })
     }
 
     /// Så mye (base64) sendes høyst i sekundet. Serverens grense er høyere.
     fn per_second(self) -> usize {
         match self {
-            Self::Sharp => 1400 * 1024,
-            Self::Balanced => 450 * 1024,
-            Self::Smooth => 2000 * 1024,
+            Self::Sharp => 2000 * 1024,
+            Self::Smooth => 2400 * 1024,
         }
     }
 
     fn max_size(self) -> (u32, u32) {
         match self {
             Self::Sharp => (MAX_W, MAX_H),
-            Self::Balanced => (1920, 1200),
             Self::Smooth => (1280, 800),
         }
     }
@@ -61,22 +58,90 @@ impl Quality {
     fn jpeg(self) -> u8 {
         match self {
             Self::Sharp => 88,
-            Self::Balanced => 72,
             Self::Smooth => 62,
         }
     }
 }
 
+/// Rutene som sendes når bildet har stått stille, får denne kvaliteten.
+const STILL_JPEG: u8 = 88;
+/// Så lenge må bildet stå stille før det skjerpes.
+const STILL_AFTER: Duration = Duration::from_millis(500);
+/// Så mye kan kvaliteten senkes når linjen ikke henger med.
+const MAX_DROP: u8 = 30;
+
+/// Tråder til skalering og koding. Halve maskinen, så tale og vindu får plass.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4))
+}
+
 /// Nabo-ruter som har endret seg sendes sammen, opptil så mange.
 const MAX_RUN: u32 = 6;
-/// Ruter som sendes på nytt hver runde selv om de er uendret, så hull fylles.
-const REFRESH: usize = 2;
+/// Så mange uendrede ruter sendes på nytt i sekundet, så hull fylles.
+const REFRESH_PER_SEC: f64 = 4.0;
 
-/// En skjerm man kan dele.
+/// Det som kan deles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Screen(u32),
+    Window(u32),
+}
+
+impl Target {
+    /// Systemets nummer på skjermen eller vinduet.
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Screen(id) | Self::Window(id) => id,
+        }
+    }
+}
+
+/// En skjerm eller et vindu i lista man velger fra.
 #[derive(Clone, Debug)]
-pub struct Display {
-    pub id: u32,
+pub struct Choice {
+    pub target: Target,
     pub label: String,
+}
+
+/// Så mange vinduer vises i velgeren, de fremste først.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const MAX_WINDOWS: usize = 12;
+/// Største forhåndsbilde.
+pub const THUMB: (u32, u32) = (192, 120);
+
+/// Valgene og forhåndsbildene deres. Bildene tas i en egen tråd, så vinduet
+/// ikke venter; de forsvinner når velgeren lukkes.
+pub struct Picker {
+    pub choices: Vec<Choice>,
+    thumbs: mpsc::Receiver<(Target, RgbImage)>,
+}
+
+impl Picker {
+    pub fn open(choices: Vec<Choice>) -> Self {
+        let (tx, thumbs) = mpsc::channel();
+        let targets: Vec<Target> = choices.iter().map(|c| c.target).collect();
+        let spawned = std::thread::Builder::new()
+            .name("forhåndsbilder".into())
+            .spawn(move || {
+                for target in targets {
+                    let Ok(Some(img)) = source(target).and_then(|mut grab| grab()) else {
+                        continue;
+                    };
+                    if tx.send((target, scale(&img, THUMB))).is_err() {
+                        return; // velgeren er lukket
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("skjermdeling: ingen forhåndsbilder: {e}");
+        }
+        Self { choices, thumbs }
+    }
+
+    /// Forhåndsbilder som har kommet siden sist.
+    pub fn new_thumbs(&self) -> impl Iterator<Item = (Target, RgbImage)> + '_ {
+        self.thumbs.try_iter()
+    }
 }
 
 fn test_mode() -> bool {
@@ -98,66 +163,136 @@ pub fn ensure_access() -> bool {
     true
 }
 
+/// Skjermene (hovedskjermen først) og deretter vinduene som kan deles.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn displays() -> Vec<Display> {
+pub fn targets() -> Vec<Choice> {
     if test_mode() {
-        return vec![test_display()];
+        return test_targets();
     }
-    let mut list: Vec<(bool, Display)> = xcap::Monitor::all()
+    let mut screens: Vec<(bool, Choice)> = xcap::Monitor::all()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|m| {
-            let id = m.id().ok()?;
+            let target = Target::Screen(m.id().ok()?);
             let name = m.friendly_name().or_else(|_| m.name()).unwrap_or_default();
             let (w, h) = (m.width().unwrap_or(0), m.height().unwrap_or(0));
             let label = format!("{name} {w}×{h}").trim().to_string();
-            Some((m.is_primary().unwrap_or(false), Display { id, label }))
+            Some((m.is_primary().unwrap_or(false), Choice { target, label }))
         })
         .collect();
-    list.sort_by_key(|(primary, _)| !primary);
-    list.into_iter().map(|(_, d)| d).collect()
+    screens.sort_by_key(|(primary, _)| !primary);
+    let mut list: Vec<Choice> = screens.into_iter().map(|(_, c)| c).collect();
+    let me = std::process::id();
+    let windows = xcap::Window::all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|w| {
+            // Ikke oss selv, ikke skjulte, og ikke småting som menylinjer og ikoner.
+            if w.pid().ok()? == me
+                || w.is_minimized().unwrap_or(false)
+                || w.width().ok()? < 200
+                || w.height().ok()? < 120
+            {
+                return None;
+            }
+            let app = w.app_name().unwrap_or_default();
+            let title = w.title().unwrap_or_default();
+            let label = window_label(&app, &title)?;
+            let target = Target::Window(w.id().ok()?);
+            Some(Choice { target, label })
+        })
+        .take(MAX_WINDOWS);
+    list.extend(windows);
+    list
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn displays() -> Vec<Display> {
+pub fn targets() -> Vec<Choice> {
     if test_mode() {
-        vec![test_display()]
+        test_targets()
     } else {
         Vec::new()
     }
 }
 
-fn test_display() -> Display {
-    Display {
-        id: 0,
-        label: "testbilde 1280×800".into(),
+/// Navnet på et vindu i velgeren. `None` for systemets egne flater.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn window_label(app: &str, title: &str) -> Option<String> {
+    const SYSTEM: [&str; 5] = [
+        "Window Server",
+        "Dock",
+        "Control Centre",
+        "Control Center",
+        "Notification Center",
+    ];
+    let (app, title) = (app.trim(), title.trim());
+    if title.is_empty() || SYSTEM.contains(&app) || title == "Program Manager" {
+        return None;
     }
+    Some(if app.is_empty() || title.contains(app) {
+        title.to_string()
+    } else {
+        format!("{app}: {title}")
+    })
 }
 
-/// Gir et bilde av skjermen hver gang den kalles.
-type Grab = Box<dyn FnMut() -> Result<RgbaImage, String>>;
+fn test_targets() -> Vec<Choice> {
+    let choice = |target, label: &str| Choice {
+        target,
+        label: label.into(),
+    };
+    vec![
+        choice(Target::Screen(0), "testbilde 1280×800"),
+        choice(Target::Window(1), "testvindu: kode"),
+    ]
+}
 
-fn source(id: u32) -> Result<Grab, String> {
+/// Gir et bilde hver gang den kalles, eller `None` hvis det ikke er noe å vise
+/// akkurat nå (vinduet er minimert).
+type Grab = Box<dyn FnMut() -> Result<Option<RgbaImage>, String>>;
+
+fn source(target: Target) -> Result<Grab, String> {
     if test_mode() {
         let start = Instant::now();
         return Ok(Box::new(move || {
-            Ok(test_image(start.elapsed().as_secs_f32()))
+            let img = test_image(start.elapsed().as_secs_f32());
+            Ok(Some(match target {
+                Target::Screen(_) => img,
+                Target::Window(_) => image::imageops::crop_imm(&img, 0, 200, 800, 500).to_image(),
+            }))
         }));
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let monitor = xcap::Monitor::all()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|m| m.id().is_ok_and(|i| i == id))
-            .ok_or("Fant ikke skjermen. Er den koblet fra?")?;
-        Ok(Box::new(move || {
-            monitor.capture_image().map_err(|e| e.to_string())
-        }))
+        match target {
+            Target::Screen(id) => {
+                let monitor = xcap::Monitor::all()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|m| m.id().is_ok_and(|i| i == id))
+                    .ok_or("Fant ikke skjermen. Er den koblet fra?")?;
+                Ok(Box::new(move || {
+                    monitor.capture_image().map(Some).map_err(|e| e.to_string())
+                }))
+            }
+            Target::Window(id) => {
+                let window = xcap::Window::all()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|w| w.id().is_ok_and(|i| i == id))
+                    .ok_or("Fant ikke vinduet. Er det lukket?")?;
+                Ok(Box::new(move || {
+                    if window.is_minimized().unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    window.capture_image().map(Some).map_err(|e| e.to_string())
+                }))
+            }
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = id;
+        let _ = target;
         Err("Skjermdeling støttes ikke på Linux ennå, men du kan se på andres.".into())
     }
 }
@@ -191,7 +326,16 @@ pub struct Share {
 }
 
 impl Share {
-    pub fn start(display: u32, quality: Quality, net: NetSender) -> Self {
+    pub fn start(target: Target, quality: Quality, net: NetSender) -> Self {
+        Self::start_with(move || source(target), quality, net)
+    }
+
+    /// Som [`Share::start`], men med en egen bildekilde (målingene bruker det).
+    fn start_with(
+        make: impl FnOnce() -> Result<Grab, String> + Send + 'static,
+        quality: Quality,
+        net: NetSender,
+    ) -> Self {
         let state = Arc::new(ShareState {
             stop: AtomicBool::new(false),
             viewers: AtomicUsize::new(0),
@@ -201,7 +345,7 @@ impl Share {
         let spawned = std::thread::Builder::new()
             .name("skjermdeling".into())
             .spawn(move || {
-                if let Err(e) = capture_loop(display, quality, &net, &s) {
+                if let Err(e) = make().and_then(|grab| capture_loop(grab, quality, &net, &s)) {
                     *s.error.lock().unwrap() = Some(e);
                 }
             });
@@ -227,17 +371,20 @@ impl Drop for Share {
 }
 
 fn capture_loop(
-    display: u32,
+    mut grab: Grab,
     quality: Quality,
     net: &NetSender,
     st: &ShareState,
 ) -> Result<(), String> {
     let tick = quality.tick();
     let mut last = Instant::now();
-    let mut grab = source(display)?;
     let mut differ = Differ::new(quality.jpeg());
+    let threads = workers();
+    // Ferdig kodede linjer som venter på plass i køen.
+    let mut ready = VecDeque::new();
     let mut seen = 0;
     let mut failures = 0;
+    let mut refresh = 0.0;
     while !st.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         // Budsjettet følger den virkelige tiden, så farten er riktig selv om
@@ -253,12 +400,29 @@ fn capture_loop(
         // Ingen ser på, eller nettet henger etter: ikke fang noe nå.
         if viewers > 0 && net.tile_room() > 0 {
             match grab() {
-                Ok(img) => {
+                Ok(None) => failures = 0,
+                Ok(Some(img)) => {
                     failures = 0;
-                    differ.update(scale(&img, quality.max_size()));
+                    refresh += REFRESH_PER_SEC * passed.as_secs_f64();
+                    differ.update(scale(&img, quality.max_size()), refresh as usize);
+                    refresh = refresh.fract();
                     let mut sent = 0;
-                    while sent < budget && net.tile_room() > 0 && !st.stop.load(Ordering::Relaxed) {
-                        let Some(line) = differ.next_tile() else {
+                    while sent < budget && !st.stop.load(Ordering::Relaxed) {
+                        if ready.is_empty() {
+                            ready.extend(differ.next_tiles(threads));
+                        }
+                        if ready.is_empty() {
+                            break;
+                        }
+                        if net.tile_room() == 0 {
+                            // Vent litt på linjen, men ikke forbi neste fangst.
+                            if started.elapsed() >= tick {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        let Some(line) = ready.pop_front() else {
                             break;
                         };
                         sent += line.len() + TILE_COST;
@@ -266,6 +430,7 @@ fn capture_loop(
                             break;
                         }
                     }
+                    differ.adapt();
                 }
                 Err(e) => {
                     failures += 1;
@@ -277,55 +442,110 @@ fn capture_loop(
         }
         std::thread::sleep(
             tick.saturating_sub(started.elapsed())
-                .max(Duration::from_millis(5)),
+                .max(Duration::from_millis(2)),
         );
     }
     Ok(())
 }
 
-/// Skalerer ned til største tillatte størrelse og fjerner alfakanalen.
+/// Skalerer ned til største tillatte størrelse og fjerner alfakanalen. Hver
+/// piksel er snittet av de den dekker, regnet ut i vannrette striper på tråder.
 fn scale(img: &RgbaImage, (max_w, max_h): (u32, u32)) -> RgbImage {
     let (w, h) = img.dimensions();
     let k = (f64::from(max_w) / f64::from(w.max(1)))
         .min(f64::from(max_h) / f64::from(h.max(1)))
         .min(1.0);
-    let rgb = |src: &RgbaImage| {
-        let mut out = Vec::with_capacity(src.len() / 4 * 3);
-        for px in src.as_raw().as_chunks::<4>().0 {
-            out.extend_from_slice(&px[..3]);
-        }
-        RgbImage::from_raw(src.width(), src.height(), out).unwrap_or_default()
-    };
-    if k >= 1.0 {
-        return rgb(img);
-    }
     let (nw, nh) = (
         ((f64::from(w) * k) as u32).max(1),
         ((f64::from(h) * k) as u32).max(1),
     );
-    rgb(&image::imageops::thumbnail(img, nw, nh))
+    if w == 0 || h == 0 {
+        return RgbImage::default();
+    }
+    let (w, h, nw, nh) = (w as usize, h as usize, nw as usize, nh as usize);
+    // Kildepikslene [fra, til) bak piksel `i` av `n`.
+    let span = |i: usize, src: usize, n: usize| {
+        let from = i * src / n;
+        (from, ((i + 1) * src / n).max(from + 1))
+    };
+    let cols: Vec<(usize, usize)> = (0..nw).map(|x| span(x, w, nw)).collect();
+    let src = img.as_raw();
+    let mut out = vec![0; nw * nh * 3];
+    let band = nh.div_ceil(workers());
+    let fill = |first: usize, rows: &mut [u8]| {
+        for (i, row) in rows.chunks_exact_mut(nw * 3).enumerate() {
+            let (y0, y1) = span(first + i, h, nh);
+            if (nw, nh) == (w, h) {
+                let line = &src[y0 * w * 4..(y0 + 1) * w * 4];
+                for (d, s) in row
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<4>().0)
+                {
+                    d.copy_from_slice(&s[..3]);
+                }
+                continue;
+            }
+            for (d, &(x0, x1)) in row.as_chunks_mut::<3>().0.iter_mut().zip(&cols) {
+                let mut sum = [0u32; 3];
+                for y in y0..y1 {
+                    for p in src[(y * w + x0) * 4..(y * w + x1) * 4].as_chunks::<4>().0 {
+                        sum[0] += u32::from(p[0]);
+                        sum[1] += u32::from(p[1]);
+                        sum[2] += u32::from(p[2]);
+                    }
+                }
+                let n = ((x1 - x0) * (y1 - y0)) as u32;
+                *d = sum.map(|c| ((c + n / 2) / n) as u8);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for (i, rows) in out.chunks_mut(band * nw * 3).enumerate() {
+            let fill = &fill;
+            s.spawn(move || fill(i * band, rows));
+        }
+    });
+    RgbImage::from_raw(nw as u32, nh as u32, out).unwrap_or_default()
 }
 
 /// Holder rede på hvilke ruter seerne mangler.
 struct Differ {
+    /// Kvaliteten brukeren valgte.
+    preset: u8,
+    /// Kvaliteten akkurat nå: senkes når linjen ikke henger med.
     jpeg: u8,
     frame: RgbImage,
     cols: u32,
     rows: u32,
     dirty: Vec<bool>,
+    /// Ruter seerne har i dårligere kvalitet enn [`STILL_JPEG`].
+    soft: Vec<bool>,
+    /// Sist noe på skjermen endret seg.
+    changed: Instant,
+    /// Skjerper et stillestående bilde.
+    sharpening: bool,
     /// Hvor neste runde begynner, så hele skjermen får sin tur.
     cursor: usize,
     refresh: usize,
 }
 
+/// Noen ruter ved siden av hverandre som skal kodes i ett.
+type Run = (u32, u32);
+
 impl Differ {
     fn new(jpeg: u8) -> Self {
         Self {
+            preset: jpeg,
             jpeg,
             frame: RgbImage::default(),
             cols: 0,
             rows: 0,
             dirty: Vec::new(),
+            soft: Vec::new(),
+            changed: Instant::now(),
+            sharpening: false,
             cursor: 0,
             refresh: 0,
         }
@@ -335,32 +555,66 @@ impl Differ {
         self.dirty.fill(true);
     }
 
-    fn update(&mut self, new: RgbImage) {
+    fn update(&mut self, new: RgbImage, refresh: usize) {
         let (w, h) = new.dimensions();
+        let mut changed = false;
         if self.frame.dimensions() != (w, h) {
             self.cols = w.div_ceil(TILE);
             self.rows = h.div_ceil(TILE);
             self.dirty = vec![true; (self.cols * self.rows) as usize];
+            self.soft = vec![false; self.dirty.len()];
             self.cursor = 0;
+            changed = true;
         } else {
             let (stride, old, raw) = (w as usize * 3, self.frame.as_raw(), new.as_raw());
             for i in 0..self.dirty.len() {
-                if self.dirty[i] {
-                    continue;
-                }
                 let (x, y, tw, th) = self.rect(i as u32, 1, w, h);
                 let (a, n) = (x as usize * 3, tw as usize * 3);
-                self.dirty[i] = (y..y + th).any(|row| {
+                let differs = (y..y + th).any(|row| {
                     let at = row as usize * stride + a;
                     old[at..at + n] != raw[at..at + n]
                 });
+                changed |= differs;
+                self.dirty[i] |= differs;
             }
-            for _ in 0..REFRESH.min(self.dirty.len()) {
+            for _ in 0..refresh.min(self.dirty.len()) {
                 self.refresh = (self.refresh + 1) % self.dirty.len();
                 self.dirty[self.refresh] = true;
             }
         }
         self.frame = new;
+        if changed {
+            self.changed = Instant::now();
+            self.sharpening = false;
+        } else if !self.sharpening && self.changed.elapsed() >= STILL_AFTER {
+            self.sharpening = true;
+            for (dirty, soft) in self.dirty.iter_mut().zip(&self.soft) {
+                *dirty |= *soft;
+            }
+        }
+    }
+
+    /// Kvaliteten til rutene som sendes nå.
+    fn quality(&self) -> u8 {
+        if self.sharpening {
+            STILL_JPEG.max(self.preset)
+        } else {
+            self.jpeg
+        }
+    }
+
+    /// Kalles etter hver runde: lå det mye igjen, komprimeres det hardere så
+    /// bildefrekvensen holder seg; kom alt fram, går kvaliteten opp igjen.
+    fn adapt(&mut self) {
+        let left = self.dirty.iter().filter(|&&d| d).count();
+        if self.sharpening {
+            return;
+        }
+        if left > self.dirty.len() / 8 {
+            self.jpeg = self.jpeg.saturating_sub(5).max(self.preset - MAX_DROP);
+        } else if left == 0 {
+            self.jpeg = (self.jpeg + 2).min(self.preset);
+        }
     }
 
     /// `run` ruter bortover fra rute `i`, i piksler.
@@ -369,34 +623,56 @@ impl Differ {
         (x, y, (run * TILE).min(w - x), TILE.min(h - y))
     }
 
-    /// Neste bit å sende, som en ferdig `/s`-linje.
-    fn next_tile(&mut self) -> Option<String> {
+    /// Velger neste bit og regner den som sendt.
+    fn next_run(&mut self) -> Option<Run> {
         let n = self.dirty.len();
         let i = (0..n)
             .map(|k| (self.cursor + k) % n)
             .find(|&i| self.dirty[i])?;
-        let (w, h) = self.frame.dimensions();
         let col = i as u32 % self.cols;
         let mut run = 1;
         while run < MAX_RUN && col + run < self.cols && self.dirty[i + run as usize] {
             run += 1;
         }
-        loop {
-            let (x, y, tw, th) = self.rect(i as u32, run, w, h);
-            let crop = image::imageops::crop_imm(&self.frame, x, y, tw, th).to_image();
-            let mut jpeg = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, self.jpeg)
-                .encode_image(&crop)
-                .ok()?;
-            let data = to_b64(&jpeg);
-            if data.len() > MAX_DATA && run > 1 {
-                run = 1;
-                continue;
-            }
-            self.dirty[i..i + run as usize].fill(false);
-            self.cursor = (i + run as usize) % n;
-            return Some(format!("/s {w} {h} {x} {y} {data}"));
+        let end = i + run as usize;
+        self.dirty[i..end].fill(false);
+        let soft = self.quality() < STILL_JPEG;
+        self.soft[i..end].fill(soft);
+        self.cursor = end % n;
+        Some((i as u32, run))
+    }
+
+    /// Koder en bit til ferdige `/s`-linjer (flere hvis den ble for stor).
+    fn encode(&self, (i, run): Run) -> Vec<String> {
+        let (w, h) = self.frame.dimensions();
+        let (x, y, tw, th) = self.rect(i, run, w, h);
+        let crop = image::imageops::crop_imm(&self.frame, x, y, tw, th).to_image();
+        let mut jpeg = Vec::new();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, self.quality());
+        if let Err(e) = { encoder }.encode_image(&crop) {
+            eprintln!("skjermdeling: kunne ikke kode en rute: {e}");
+            return Vec::new();
         }
+        let data = to_b64(&jpeg);
+        if data.len() > MAX_DATA && run > 1 {
+            return (i..i + run).flat_map(|i| self.encode((i, 1))).collect();
+        }
+        vec![format!("/s {w} {h} {x} {y} {data}")]
+    }
+
+    /// De neste bitene, høyst `max`, kodet samtidig. Tom når alt er sendt.
+    fn next_tiles(&mut self, max: usize) -> Vec<String> {
+        let runs: Vec<Run> = std::iter::from_fn(|| self.next_run()).take(max).collect();
+        let this = &*self;
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = runs
+                .into_iter()
+                .map(|r| s.spawn(move || this.encode(r)))
+                .collect();
+            jobs.into_iter()
+                .flat_map(|j| j.join().unwrap_or_default())
+                .collect()
+        })
     }
 }
 
@@ -411,6 +687,34 @@ pub struct Canvas {
     /// Øker for hver bit, så vinduet vet når teksturen må oppdateres.
     pub version: u64,
     pub last: Option<Instant>,
+    /// Rutene som er tegnet i bildet som bygges nå.
+    seen: HashSet<(u16, u16)>,
+    /// Når de siste bildene begynte.
+    frames: VecDeque<Instant>,
+}
+
+/// Bildefrekvensen regnes over så lang tid.
+const RATE_WINDOW: Duration = Duration::from_secs(3);
+
+impl Canvas {
+    /// Protokollen har ingen bilder, bare ruter: kommer samme rute igjen, har
+    /// et nytt bilde begynt.
+    fn count(&mut self, at: (u16, u16), now: Instant) {
+        if !self.seen.insert(at) {
+            self.seen.clear();
+            self.seen.insert(at);
+            self.frames.push_back(now);
+        }
+        while self.frames.front().is_some_and(|&t| now - t > RATE_WINDOW) {
+            self.frames.pop_front();
+        }
+    }
+
+    /// Bilder i sekundet den siste stunden.
+    pub fn rate(&self, now: Instant) -> f32 {
+        let recent = self.frames.iter().filter(|&&t| now - t <= RATE_WINDOW);
+        recent.count() as f32 / RATE_WINDOW.as_secs_f32()
+    }
 }
 
 /// Dekoder en bit. Bildet kommer fra andre, så størrelsen sjekkes før noe pakkes ut.
@@ -464,7 +768,9 @@ impl Viewer {
             }
         }
         c.version += 1;
-        c.last = Some(Instant::now());
+        let now = Instant::now();
+        c.count(at, now);
+        c.last = Some(now);
     }
 
     pub fn open(&self, name: &str) {
@@ -483,18 +789,27 @@ impl Viewer {
 }
 
 #[cfg(test)]
+mod bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Sender alle ventende biter til en seer, og gir antall biter.
     fn pump(d: &mut Differ, v: &Viewer) -> usize {
         let mut n = 0;
-        while let Some(line) = d.next_tile() {
-            let t = rust_chat::screen::parse(line.strip_prefix("/s ").unwrap()).expect("gyldig");
-            v.receive("Kari", (t.w, t.h), (t.x, t.y), t.data);
-            n += 1;
+        loop {
+            let lines = d.next_tiles(3);
+            if lines.is_empty() {
+                return n;
+            }
+            for line in lines {
+                let t =
+                    rust_chat::screen::parse(line.strip_prefix("/s ").unwrap()).expect("gyldig");
+                v.receive("Kari", (t.w, t.h), (t.x, t.y), t.data);
+                n += 1;
+            }
         }
-        n
     }
 
     fn error(v: &Viewer, want: &RgbImage) -> f64 {
@@ -518,30 +833,78 @@ mod tests {
         let (mut d, v) = (Differ::new(72), Viewer::default());
         v.open("Kari");
         let first = scale(&test_image(0.0), (1920, 1200));
-        d.update(first.clone());
+        d.update(first.clone(), 0);
         let all = pump(&mut d, &v);
         assert!(error(&v, &first) < 6.0, "{}", error(&v, &first));
 
-        // Uendret: bare de få rutene som alltid friskes opp.
-        d.update(first.clone());
-        assert!(pump(&mut d, &v) <= REFRESH);
+        // Uendret: bare rutene som friskes opp.
+        // På en travel maskin kan bildet ellers ha stått stille lenge nok til å skjerpes.
+        d.changed = Instant::now();
+        d.update(first.clone(), 2);
+        assert!(pump(&mut d, &v) <= 2);
 
         // En liten endring sender lite, og seeren får riktig bilde.
         let second = scale(&test_image(0.4), (1920, 1200));
-        d.update(second.clone());
+        d.update(second.clone(), 0);
         let some = pump(&mut d, &v);
         assert!(some > 0 && some < all / 2, "{some} av {all}");
         assert!(error(&v, &second) < 6.0);
 
         // Ny størrelse (annen skjerm) starter på nytt.
         let small = RgbImage::from_pixel(130, 70, image::Rgb([200, 10, 10]));
-        d.update(small.clone());
+        d.update(small.clone(), 0);
         assert!(pump(&mut d, &v) > 0);
         assert!(error(&v, &small) < 6.0);
     }
 
     #[test]
+    fn slow_links_lower_quality_and_still_screens_are_sharpened() {
+        let (mut d, v) = (Differ::new(62), Viewer::default());
+        v.open("Kari");
+        let img = scale(&test_image(0.0), (1280, 800));
+        d.update(img.clone(), 0);
+        // Ingenting sendt ennå: neste runde komprimerer hardere, men aldri for hardt.
+        for _ in 0..20 {
+            d.adapt();
+        }
+        assert_eq!(d.quality(), 62 - MAX_DROP);
+        let all = pump(&mut d, &v);
+        d.adapt();
+        assert!(d.quality() > 62 - MAX_DROP);
+        // Når bildet har stått stille, sendes de uklare rutene skarpt, én gang.
+        d.changed -= STILL_AFTER;
+        d.update(img.clone(), 0);
+        assert_eq!(d.quality(), STILL_JPEG);
+        assert_eq!(pump(&mut d, &v), all);
+        d.update(img.clone(), 0);
+        assert_eq!(pump(&mut d, &v), 0);
+    }
+
+    #[test]
+    fn counts_frames_and_names_windows() {
+        let (mut c, start) = (Canvas::default(), Instant::now());
+        // Tre bilder à to ruter.
+        for i in 0..3 {
+            let t = start + Duration::from_millis(100 * i);
+            c.count((0, 0), t);
+            c.count((64, 0), t);
+        }
+        assert_eq!(c.frames.len(), 2);
+        assert!(c.rate(start + Duration::from_secs(1)) > 0.5);
+        assert_eq!(c.rate(start + Duration::from_secs(9)), 0.0);
+
+        assert_eq!(window_label("Kode", "main.rs").unwrap(), "Kode: main.rs");
+        assert_eq!(window_label("Spill", "Spill").unwrap(), "Spill");
+        assert!(window_label("Dock", "Dock").is_none());
+        assert!(window_label("Kode", " ").is_none());
+    }
+
+    #[test]
     fn big_screens_are_scaled_down() {
+        let flat = RgbaImage::from_pixel(300, 100, image::Rgba([10, 200, 30, 255]));
+        let small = scale(&flat, (128, 128));
+        assert_eq!(small.dimensions(), (128, 42));
+        assert!(small.pixels().all(|p| p.0 == [10, 200, 30]));
         let img = RgbaImage::new(5120, 2880);
         assert_eq!(scale(&img, (1920, 1200)).dimensions(), (1920, 1080));
         assert_eq!(
@@ -583,16 +946,16 @@ mod tests {
     #[test]
     #[ignore = "trenger en skjerm og tilgang til skjermopptak"]
     fn real_screen_is_fast_enough() {
-        let display = displays().first().cloned().expect("en skjerm");
-        let mut grab = source(display.id).unwrap();
+        let first = targets().first().cloned().expect("en skjerm");
+        let mut grab = source(first.target).unwrap();
         let (mut d, v) = (Differ::new(72), Viewer::default());
         v.open("Kari");
         for round in 0..5 {
             let t = Instant::now();
-            let img = grab().unwrap();
+            let img = grab().unwrap().expect("et bilde");
             let grabbed = t.elapsed();
             let small = scale(&img, (1920, 1200));
-            d.update(small.clone());
+            d.update(small.clone(), 0);
             let prepared = t.elapsed();
             let n = pump(&mut d, &v);
             println!(

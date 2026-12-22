@@ -87,6 +87,7 @@ impl Client {
             account: self.account.is_some(),
             reply,
             file,
+            nonce: self.sending.as_ref().map_or(0, |s| s.nonce),
             ..Default::default()
         }
     }
@@ -99,7 +100,10 @@ impl Client {
         file: Option<Attachment>,
         choices: usize,
     ) -> Vec<Event> {
-        if let Some(why) = self.silenced() {
+        if let Some(why) = self
+            .silenced_here()
+            .or_else(|| self.misplaced(&format!("#{}", self.room)))
+        {
             return reply(why);
         }
         let mut extra = self.new_extra(reply_to, file);
@@ -120,8 +124,15 @@ impl Client {
             extra,
         };
         let room = self.room();
-        self.hub.record(&room, &event);
-        self.hub.to_room(self.id, &room, event);
+        if !self.hub.record(&room, &event) {
+            // Rommet er slettet.
+            return match self.sending {
+                Some(_) => reply(format!("#{room} finnes ikke lenger.")),
+                None => Vec::new(),
+            };
+        }
+        self.hub.post(self.id, &room, event);
+        self.accepted();
         if mentions_bot && let Some(e) = self.hub.ask_bot(room) {
             return vec![e];
         }
@@ -180,6 +191,11 @@ impl Client {
             if st.accounts.blocks(a, b) || st.accounts.blocks(b, a) {
                 return reply("Du kan ikke endre denne samtalen.");
             }
+        }
+        if !matches!(event, Event::Private { .. })
+            && let Some(why) = self.muted_here(&st)
+        {
+            return reply(why);
         }
         if let Err(e) = edit(self, &mut event) {
             return reply(e);
@@ -283,6 +299,9 @@ impl Client {
             let private = matches!(event, Event::Private { .. });
             if !self.is_mine(&event) && (private || !self.moderates(&st)) {
                 return reply("Du kan bare slette dine egne meldinger.");
+            }
+            if !self.is_mine(&event) && self.above_me(&st, &event) {
+                return reply("Du kan ikke slette meldingene til eieren.");
             }
             if let Event::Private { from, to, .. } = &event {
                 st.accounts.delete_dm(id);
@@ -477,9 +496,10 @@ impl Client {
         }]
     }
 
-    /// Meldingene før `id` i rommet.
+    /// Meldingene før `id` i rommet. `/eldre <id> <mål>` henter helt tilbake til
+    /// målet i én sending, så man kan hoppe til et gammelt sitat.
     pub(super) fn older(&self, arg: &str) -> Vec<Event> {
-        let Some((id, _)) = id_and_rest(arg) else {
+        let Some((id, rest)) = id_and_rest(arg) else {
             return reply("Skriv /eldre <id>.");
         };
         let st = self.hub.lock();
@@ -490,7 +510,15 @@ impl Client {
             .iter()
             .position(|e| e.extra().is_some_and(|x| x.id == id))
             .unwrap_or(0);
-        let start = end.saturating_sub(PAGE);
+        let mut start = end.saturating_sub(PAGE);
+        if let Ok(target) = rest.parse::<u64>()
+            && let Some(at) = h
+                .range(..end)
+                .position(|e| e.extra().is_some_and(|x| x.id == target && target > 0))
+        {
+            // Litt sammenheng før meldingen man hopper til.
+            start = start.min(at.saturating_sub(20));
+        }
         vec![Event::Older {
             events: h.range(start..end).cloned().collect(),
             more: start > 0,

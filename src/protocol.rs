@@ -122,6 +122,9 @@ pub struct RoomInfo {
     /// Bare for inviterte. Vises ikke for andre.
     #[serde(default, skip_serializing_if = "is_default")]
     pub private: bool,
+    /// De eieren har gjort til moderator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moderators: Vec<String>,
     /// Hvem som får se et privat rom. Bare på serveren, sendes aldri.
     #[serde(skip)]
     pub members: BTreeSet<String>,
@@ -129,6 +132,108 @@ pub struct RoomInfo {
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
+}
+
+/// Alt om ett rom, svar på `/rominfo`. Det bare eieren eller moderatorene
+/// skal se, er tomt for alle andre.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomDetails {
+    pub room: String,
+    #[serde(default)]
+    pub topic: String,
+    /// Tomt for rom ingen eier, som lobbyen.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub moderators: Vec<String>,
+    /// Bare for private rom: hvem som slipper inn, eieren medregnet.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Bare for moderatorer: hvem som ikke får skrive her.
+    #[serde(default)]
+    pub muted: Vec<RoomMute>,
+    /// Bare for eieren: kodene som fortsatt virker.
+    #[serde(default)]
+    pub invites: Vec<InviteInfo>,
+    #[serde(default)]
+    pub pinned: Vec<Event>,
+    /// Koden som nettopp ble laget. Sendes bare denne ene gangen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMute {
+    pub name: String,
+    pub minutes: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub id: u32,
+    pub uses_left: u32,
+    pub minutes_left: u32,
+}
+
+/// `45 min`, `3 t` eller `2 døgn`.
+pub fn short_time(minutes: u32) -> String {
+    match minutes {
+        0..=59 => format!("{minutes} min"),
+        60..=2879 => format!("{} t", minutes.div_ceil(60)),
+        _ => format!("{} døgn", minutes.div_ceil(1440)),
+    }
+}
+
+impl RoomDetails {
+    /// Som tekst, for terminalklientene.
+    pub fn lines(&self) -> Vec<String> {
+        let kind = if self.private { "privat" } else { "åpent" };
+        let mut out = vec![format!("#{} ({kind})", self.room)];
+        if !self.topic.is_empty() {
+            out.push(format!("Emne: {}", self.topic));
+        }
+        if !self.owner.is_empty() {
+            out.push(format!("Eier: {}", self.owner));
+        }
+        for (what, names) in [
+            ("Moderatorer", &self.moderators),
+            ("Medlemmer", &self.members),
+        ] {
+            if !names.is_empty() {
+                out.push(format!("{what}: {}", names.join(", ")));
+            }
+        }
+        for m in &self.muted {
+            out.push(format!(
+                "Kan ikke skrive: {} ({} igjen)",
+                m.name,
+                short_time(m.minutes)
+            ));
+        }
+        for i in &self.invites {
+            out.push(format!(
+                "Kode nr. {}: {} bruk igjen, virker i {}. Trekk tilbake med /invitasjon trekk {}",
+                i.id,
+                i.uses_left,
+                short_time(i.minutes_left),
+                i.id
+            ));
+        }
+        if !self.pinned.is_empty() {
+            out.push(format!(
+                "Festede meldinger: {} (/festet)",
+                self.pinned.len()
+            ));
+        }
+        if let Some(code) = &self.new_code {
+            out.push(format!(
+                "Ny invitasjonskode: {code}  Den vises bare nå. Den som får den, skriver /kode {code}"
+            ));
+        }
+        out
+    }
 }
 
 /// Meldingen det svares på.
@@ -178,6 +283,10 @@ pub struct Extra {
     pub reactions: Vec<Reaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<Attachment>,
+    /// Avsenderens egen merkelapp på meldingen (`/kvittering`), så den kjenner
+    /// igjen sin egen og serveren kan se om den er sendt før. 0 = ingen.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub nonce: u64,
 }
 
 /// Noe brukerne har lastet opp til alle: emoji, klistremerke eller lyd.
@@ -214,6 +323,17 @@ pub struct Conversation {
     pub unread: usize,
     /// Tidspunkt for siste melding.
     pub last: i64,
+}
+
+/// Et rom med meldinger du ikke har lest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomUnread {
+    pub room: String,
+    /// Alt etter denne id-en (mikrosekunder siden 1970) er nytt.
+    pub since: u64,
+    /// Hvor mange av de nye som nevner deg.
+    #[serde(default)]
+    pub mentions: u32,
 }
 
 /// En som deler skjermen sin i rommet.
@@ -267,6 +387,8 @@ pub enum Event {
         events: Vec<Event>,
         more: bool,
     },
+    /// Svar på `/rominfo` og `/invitasjon`.
+    RoomDetails(Box<RoomDetails>),
     /// Svar på `/søk` og `/festet`.
     Found {
         title: String,
@@ -302,6 +424,27 @@ pub enum Event {
     System {
         text: String,
         ts: i64,
+    },
+    /// Noen skrev i et annet rom du har tilgang til. Bare hvor og om det gjelder
+    /// deg, aldri innholdet. Sendes til innloggede som har bedt om det med `/uleste`.
+    Activity {
+        room: String,
+        id: u64,
+        #[serde(default)]
+        mention: bool,
+    },
+    /// Svar på `/uleste`: rommene med noe nytt siden du sist var der.
+    Unread {
+        rooms: Vec<RoomUnread>,
+    },
+    /// Svar på `/kvittering` uten noe mer: serveren kan bekrefte meldinger.
+    Receipts,
+    /// Svar på en melding sendt med `/kvittering <id> …`. Uten `error` er den
+    /// tatt imot; med `error` ble den ikke sendt.
+    Receipt {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Hvem som er i rommet ditt.
     Users {
@@ -381,9 +524,18 @@ pub enum Event {
         name: String,
         key: String,
     },
-    /// Hvem som er med i talekanalen i rommet ditt. Sendes når noen blir med eller går.
+    /// Hvem som er med i talekanalen i et rom: det du står i, eller det du
+    /// snakker i. Sendes når noen blir med eller går.
     Voice {
+        /// Tomt fra eldre servere: da gjelder det rommet du står i.
+        #[serde(default)]
+        room: String,
         members: Vec<Profile>,
+    },
+    /// Serveren har tatt deg ut av talekanalen i `room`. Går bare til klienter
+    /// som har sendt `/talefast`.
+    VoiceEnded {
+        room: String,
     },
     /// 20 ms lyd fra en som snakker, kodet med [`crate::voice`] og base64.
     /// Går bare til dem som er med i talekanalen.

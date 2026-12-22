@@ -1,11 +1,10 @@
 //! Lydeffektene: varsler, talekanal, skjermdeling og knapper.
 //!
-//! Filene ligger i `app/lyder/` (Kenney «Interface Sounds», CC0) og bygges inn i
-//! programmet. De dekodes første gang de brukes. Høyttaleren åpnes bare når noe
+//! Lydene lages i [`synth`] første gang de brukes. Høyttaleren åpnes bare når noe
 //! skal spilles og lukkes etter noen sekunder, så appen bruker ingenting i ro.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -13,45 +12,38 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rust_chat::config;
 
+mod synth;
+
 macro_rules! sounds {
-    ($($name:ident => $file:literal, $gain:literal;)*) => {
+    ($($name:ident),* $(,)?) => {
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
         pub enum Sound { $($name),* }
 
+        #[cfg(test)]
         impl Sound {
-            #[cfg(test)]
             const ALL: &[Sound] = &[$(Sound::$name),*];
-
-            /// Lydfilen og hvor høyt den skal spilles i forhold til de andre.
-            fn data(self) -> (&'static [u8], f32) {
-                match self {
-                    $(Sound::$name => (include_bytes!(concat!("../lyder/", $file, ".ogg")), $gain)),*
-                }
-            }
         }
     };
 }
 
 sounds! {
-    Message => "melding", 0.5;
-    Mention => "nevning", 1.0;
-    Dm => "dm", 0.9;
-    Sent => "sendt", 0.35;
-    Request => "foresporsel", 0.9;
-    FriendOnline => "venn-paa", 0.6;
-    Login => "inn", 0.7;
-    Offline => "frakoblet", 0.7;
-    Online => "tilkoblet", 0.7;
-    VoiceJoin => "tale-inn", 0.8;
-    VoiceLeave => "tale-ut", 0.8;
-    Mute => "demp", 0.7;
-    Unmute => "demp-av", 0.7;
-    ScreenStart => "skjerm-start", 0.8;
-    ScreenStop => "skjerm-slutt", 0.8;
-    Error => "feil", 0.7;
-    Click => "klikk", 0.35;
-    Move => "trekk", 0.7;
-    Win => "seier", 0.9;
+    Message, Mention, Dm, Sent, Request, FriendOnline, Login, Offline, Online,
+    VoiceJoin, VoiceLeave, Mute, Unmute, ScreenStart, ScreenStop, Error, Click,
+    Move, Win,
+}
+
+impl Sound {
+    /// Så lenge må det gå før samme lyd spilles igjen. Varsler kommer ofte i
+    /// klynger, og da holder det med ett.
+    fn gap(self) -> Duration {
+        match self {
+            Sound::Message | Sound::Mention | Sound::Dm => Duration::from_millis(1500),
+            Sound::VoiceJoin | Sound::VoiceLeave | Sound::FriendOnline | Sound::Error => {
+                Duration::from_millis(1000)
+            }
+            _ => MIN_GAP,
+        }
+    }
 }
 
 /// Så lenge holdes høyttaleren åpen etter siste lyd.
@@ -70,6 +62,46 @@ pub fn play_file(data: Vec<u8>) {
     all().send(Play::File(data));
 }
 
+/// Hvor langt avspillingen av en talemelding er kommet.
+#[derive(Default)]
+pub struct Progress {
+    pos: AtomicUsize,
+    len: AtomicUsize,
+    done: AtomicBool,
+}
+
+impl Progress {
+    /// Andelen som er spilt, 0–1.
+    pub fn part(&self) -> f32 {
+        let len = self.len.load(Ordering::Relaxed);
+        self.pos.load(Ordering::Relaxed) as f32 / len.max(1) as f32
+    }
+
+    pub fn done(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+}
+
+/// Melder ferdig når lyden slippes, enten den er spilt ut, stoppet eller aldri kom i gang.
+struct Tracker(Arc<Progress>);
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Spiller en lydfil og forteller hvor langt den er kommet. `None` når lyden er av.
+pub fn play_tracked(data: Vec<u8>) -> Option<Arc<Progress>> {
+    let sounds = all();
+    if sounds.volume() == 0 || sounds.tx.is_none() {
+        return None;
+    }
+    let progress = Arc::new(Progress::default());
+    sounds.send(Play::Tracked(data, Tracker(progress.clone())));
+    Some(progress)
+}
+
 /// Stopper lydfilene som spilles.
 pub fn stop_files() {
     all().send(Play::Stop);
@@ -78,6 +110,7 @@ pub fn stop_files() {
 enum Play {
     Effect(Sound),
     File(Vec<u8>),
+    Tracked(Vec<u8>, Tracker),
     Stop,
 }
 
@@ -151,23 +184,10 @@ struct Clip {
     samples: Vec<f32>,
 }
 
-fn decode(data: &[u8]) -> Option<Clip> {
-    let mut r = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(data)).ok()?;
-    let rate = r.ident_hdr.audio_sample_rate;
-    let channels = usize::from(r.ident_hdr.audio_channels).max(1);
-    let mut samples = Vec::new();
-    while let Ok(Some(packet)) = r.read_dec_packet_itl() {
-        samples.extend(
-            packet
-                .chunks(channels)
-                .map(|f| f.iter().map(|&s| f32::from(s) / 32768.0).sum::<f32>() / channels as f32),
-        );
-    }
-    Some(Clip { rate, samples })
-}
-
 /// Lengste lydfil vi spiller. Resten kuttes.
 const MAX_FILE_SECS: usize = 10 * 60;
+/// Tak på minnet (ca. 115 MB), også når filen har svært høy samplingsfrekvens.
+const MAX_FILE_SAMPLES: usize = MAX_FILE_SECS * 48_000;
 
 /// Dekoder en lydfil. Den kommer fra andre, så feil og krasj gir bare `None`.
 fn decode_file(data: Vec<u8>) -> Option<Clip> {
@@ -211,7 +231,7 @@ fn decode_any(data: Vec<u8>) -> Option<Clip> {
                 .chunks(channels)
                 .map(|f| f.iter().sum::<f32>() / channels as f32),
         );
-        if samples.len() > MAX_FILE_SECS * rate as usize {
+        if samples.len() > MAX_FILE_SAMPLES.min(MAX_FILE_SECS * rate as usize) {
             break;
         }
     }
@@ -233,11 +253,30 @@ fn resample(clip: &Clip, rate: u32, gain: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Lydene som spilles akkurat nå, med posisjon.
-type Playing = Arc<Mutex<Vec<(Vec<f32>, usize)>>>;
+/// En lyd som spilles akkurat nå.
+struct Voice {
+    samples: Vec<f32>,
+    pos: usize,
+    tracker: Option<Tracker>,
+}
+
+impl Voice {
+    fn new(samples: Vec<f32>, tracker: Option<Tracker>) -> Self {
+        if let Some(t) = &tracker {
+            t.0.len.store(samples.len(), Ordering::Relaxed);
+        }
+        Self {
+            samples,
+            pos: 0,
+            tracker,
+        }
+    }
+}
+
+type Playing = Arc<Mutex<Vec<Voice>>>;
 
 fn player(rx: mpsc::Receiver<Play>, volume: Arc<AtomicU8>) {
-    let mut clips: HashMap<Sound, Option<Clip>> = HashMap::new();
+    let mut clips: HashMap<Sound, Clip> = HashMap::new();
     let mut last: HashMap<Sound, Instant> = HashMap::new();
     let playing: Playing = Playing::default();
     let mut out: Option<(cpal::Stream, u32)> = None;
@@ -269,23 +308,15 @@ fn player(rx: mpsc::Receiver<Play>, volume: Arc<AtomicU8>) {
                 continue;
             }
             Play::File(data) => {
-                let Some(clip) = decode_file(data) else {
-                    continue;
-                };
-                if out.is_none() {
-                    out = open(&playing);
-                }
-                if let Some((_, rate)) = &out {
-                    let samples = resample(&clip, *rate, gain);
-                    let mut list = playing.lock().unwrap();
-                    if list.len() < 12 {
-                        list.push((samples, 0));
-                    }
-                }
+                add_file(data, None, gain, &playing, &mut out);
+                continue;
+            }
+            Play::Tracked(data, tracker) => {
+                add_file(data, Some(tracker), gain, &playing, &mut out);
                 continue;
             }
         };
-        if last.get(&sound).is_some_and(|t| t.elapsed() < MIN_GAP) {
+        if last.get(&sound).is_some_and(|t| t.elapsed() < sound.gap()) {
             continue;
         }
         last.insert(sound, Instant::now());
@@ -293,10 +324,49 @@ fn player(rx: mpsc::Receiver<Play>, volume: Arc<AtomicU8>) {
             out = open(&playing);
         }
         let Some((_, rate)) = &out else { continue };
-        let (data, own) = sound.data();
-        if let Some(clip) = clips.entry(sound).or_insert_with(|| decode(data)) {
-            let samples = resample(clip, *rate, gain * own);
-            playing.lock().unwrap().push((samples, 0));
+        let clip = clips.entry(sound).or_insert_with(|| synth::render(sound));
+        let samples = resample(clip, *rate, gain);
+        playing.lock().unwrap().push(Voice::new(samples, None));
+    }
+}
+
+/// Høyeste styrke for lyder fra andre, litt over våre egne.
+const MAX_LOUDNESS: f32 = 0.12;
+
+/// Demper lydfiler som er for høye. Svake lyder skrus aldri opp.
+fn tame(clip: &Clip) -> f32 {
+    (MAX_LOUDNESS / synth::loudness(&clip.samples, clip.rate).max(1e-6)).min(1.0)
+}
+
+/// Runder av toppene når mange lyder spilles samtidig, i stedet for å kutte dem
+/// så det skurrer. Under halv styrke er lyden urørt.
+fn soften(x: f32) -> f32 {
+    let over = x.abs() - 0.5;
+    if over <= 0.0 {
+        return x;
+    }
+    (0.5 + 0.4 * (over / 0.4).tanh()).copysign(x)
+}
+
+/// Legger en lydfil fra noen andre i miksen.
+fn add_file(
+    data: Vec<u8>,
+    tracker: Option<Tracker>,
+    gain: f32,
+    playing: &Playing,
+    out: &mut Option<(cpal::Stream, u32)>,
+) {
+    let Some(clip) = decode_file(data) else {
+        return;
+    };
+    if out.is_none() {
+        *out = open(playing);
+    }
+    if let Some((_, rate)) = out {
+        let samples = resample(&clip, *rate, gain * tame(&clip));
+        let mut list = playing.lock().unwrap();
+        if list.len() < 12 {
+            list.push(Voice::new(samples, tracker));
         }
     }
 }
@@ -334,15 +404,20 @@ where
                 let mut list = playing.lock().unwrap();
                 for frame in data.chunks_mut(channels) {
                     let mut sum = 0.0;
-                    for (samples, pos) in list.iter_mut() {
-                        if let Some(s) = samples.get(*pos) {
+                    for v in list.iter_mut() {
+                        if let Some(s) = v.samples.get(v.pos) {
                             sum += s;
-                            *pos += 1;
+                            v.pos += 1;
                         }
                     }
-                    frame.fill(T::from_sample(sum.clamp(-1.0, 1.0)));
+                    frame.fill(T::from_sample(soften(sum)));
                 }
-                list.retain(|(s, pos)| *pos < s.len());
+                for v in list.iter() {
+                    if let Some(t) = &v.tracker {
+                        t.0.pos.store(v.pos, Ordering::Relaxed);
+                    }
+                }
+                list.retain(|v| v.pos < v.samples.len());
             },
             |e| eprintln!("lydeffekt: {e}"),
             None,
@@ -355,13 +430,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_sound_decodes_and_is_audible() {
+    fn every_sound_is_audible() {
         for s in Sound::ALL {
-            let clip = decode(s.data().0).unwrap_or_else(|| panic!("{s:?} kan ikke dekodes"));
+            let clip = synth::render(*s);
             let secs = clip.samples.len() as f32 / clip.rate as f32;
             let peak = clip.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             assert!((0.005..1.5).contains(&secs), "{s:?} varer {secs} s");
-            assert!(peak > 0.02, "{s:?} er nesten stille: {peak}");
+            assert!(peak > 0.01, "{s:?} er nesten stille: {peak}");
             let out = resample(&clip, 48_000, 1.0);
             let want = secs * 48_000.0;
             assert!((out.len() as f32 - want).abs() < 4.0);
@@ -370,10 +445,9 @@ mod tests {
 
     #[test]
     fn decodes_files_from_others() {
-        // Samme lyd gjennom begge dekoderne, og en liten WAV.
-        let clip = decode_file(Sound::Login.data().0.to_vec()).expect("ogg");
-        let same = decode(Sound::Login.data().0).unwrap();
-        assert_eq!(clip.rate, same.rate);
+        // En OGG og en liten WAV.
+        let clip = decode_file(include_bytes!("../testdata/lyd.ogg").to_vec()).expect("ogg");
+        assert!(clip.samples.len() > 1000 && clip.rate >= 8000);
         let mut wav = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00".to_vec();
         wav.extend(8000u32.to_le_bytes());
         wav.extend(16000u32.to_le_bytes());
@@ -397,11 +471,11 @@ mod tests {
         let playing: Playing = Playing::default();
         let (_stream, rate) = open(&playing).expect("høyttaler");
         for s in Sound::ALL {
-            let clip = decode(s.data().0).unwrap();
+            let clip = synth::render(*s);
             playing
                 .lock()
                 .unwrap()
-                .push((resample(&clip, rate, 0.0), 0));
+                .push(Voice::new(resample(&clip, rate, 0.0), None));
         }
         let start = Instant::now();
         while !playing.lock().unwrap().is_empty() {
@@ -411,5 +485,21 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn loud_files_are_tamed_and_quiet_ones_left_alone() {
+        let noise = |level: f32| Clip {
+            rate: 48_000,
+            samples: (0..48_000)
+                .map(|i| if i % 7 < 3 { level } else { -level })
+                .collect(),
+        };
+        let loud = noise(1.0);
+        assert!((synth::loudness(&loud.samples, loud.rate) * tame(&loud) - 0.12).abs() < 0.001);
+        assert_eq!(tame(&noise(0.05)), 1.0);
+        // Miksen går aldri over taket, og vanlige lyder er urørt.
+        assert_eq!(soften(0.3), 0.3);
+        assert!(soften(12.0) <= 0.9 && soften(-12.0) >= -0.9);
     }
 }

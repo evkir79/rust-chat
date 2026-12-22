@@ -1,0 +1,12 @@
+# Alt som ikke trengs for å bygge, og framfor alt serverens egne data.
+/target
+/.git
+/docs
+/brukere.json
+/dm.jsonl
+/chat-historikk.jsonl
+/felles.json
+/server-identitet.pem
+/chat-filer
+/sikkerhetskopi
+**/*.tmp

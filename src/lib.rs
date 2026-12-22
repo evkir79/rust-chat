@@ -5,6 +5,7 @@
 //! tegnebrett og (hvis den er slått på) en Claude-bot.
 
 pub mod accounts;
+pub mod backup;
 pub mod bot;
 pub mod commands;
 pub mod config;
@@ -13,6 +14,7 @@ pub mod files;
 pub mod games;
 mod history;
 pub mod hub;
+mod limits;
 pub mod net;
 pub mod protocol;
 pub mod quic;
@@ -20,9 +22,12 @@ pub mod screen;
 mod session;
 pub mod shared;
 pub mod tcp;
+pub mod update;
 pub mod voice;
 
 pub use hub::{Client, Hub};
+
+pub use limits::{MAX_CONNECTIONS, MAX_PER_ADDRESS};
 
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

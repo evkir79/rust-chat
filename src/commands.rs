@@ -42,7 +42,7 @@ pub const GROUPS: [&str; 8] = [
     "Chat", "Konto", "Venner", "Rom", "Profil", "Moro", "Admin", "Annet",
 ];
 
-pub const ALL: [Cmd; 58] = [
+pub const ALL: [Cmd; 65] = [
     cmd(
         "/dm",
         "<navn>",
@@ -75,6 +75,7 @@ pub const ALL: [Cmd; 58] = [
         "del et bilde (eller dra filen inn)",
         "Chat",
     ),
+    cmd("/fil", "<sti>", "send en fil (logg inn først)", "Chat"),
     cmd("/søk", "<tekst>", "søk i meldingene i rommet", "Chat"),
     cmd("/festet", "", "vis de festede meldingene", "Chat"),
     cmd(
@@ -91,12 +92,7 @@ pub const ALL: [Cmd; 58] = [
     ),
     cmd("/loggut", "", "logg ut (og glem innloggingen her)", "Konto"),
     cmd("/rom", "", "vis alle rom", "Rom"),
-    cmd(
-        "/tale",
-        "[av]",
-        "bli med i talechatten i rommet (i appen)",
-        "Rom",
-    ),
+    cmd("/tale", "[av]", "bli med i talen i rommet (i appen)", "Rom"),
     cmd(
         "/skjerm",
         "[av]",
@@ -113,6 +109,26 @@ pub const ALL: [Cmd; 58] = [
         "Rom",
     ),
     cmd("/fjern", "<navn>", "send noen ut av rommet", "Rom"),
+    cmd("/rominfo", "", "vis alt om rommet", "Rom"),
+    cmd(
+        "/moderator",
+        "<navn> [av]",
+        "gi eller ta fra noen ansvar i rommet",
+        "Rom",
+    ),
+    cmd(
+        "/romstum",
+        "<navn> <min>",
+        "demp noen i dette rommet (0 opphever)",
+        "Rom",
+    ),
+    cmd(
+        "/invitasjon",
+        "[ny|trekk]",
+        "invitasjonskoder til et privat rom",
+        "Rom",
+    ),
+    cmd("/kode", "<kode>", "bli med med en invitasjonskode", "Rom"),
     cmd("/slettrom", "", "slett rommet (bare eieren)", "Rom"),
     cmd("/nick", "<navn>", "bytt navn", "Profil"),
     cmd("/farge", "<farge>", "bytt farge på navnet ditt", "Profil"),
@@ -217,13 +233,19 @@ pub const ALL: [Cmd; 58] = [
     cmd(
         "/opphev",
         "<navn>",
-        "opphev utestenging eller stum (admin)",
+        "opphev utestenging eller demping (admin)",
+        "Admin",
+    ),
+    cmd(
+        "/serverinfo",
+        "",
+        "vis hvordan serveren har det (admin)",
         "Admin",
     ),
     cmd(
         "/stum",
         "<navn> <min>",
-        "stum en bruker i antall minutter (admin)",
+        "demp en bruker på hele serveren i antall minutter (admin)",
         "Admin",
     ),
 ];
@@ -315,7 +337,7 @@ mod tests {
         assert_eq!(names, ["/nick", "/navnestil", "/nøkkel"]);
         let names: Vec<_> = matching("/l").iter().map(|c| c.name).collect();
         assert_eq!(names, ["/logginn", "/loggut", "/liste", "/lydtavle"]);
-        assert_eq!(matching("/").len(), 54);
+        assert_eq!(matching("/").len(), 61);
         assert!(matching("/nick even").is_empty());
         assert!(matching("hei").is_empty());
     }

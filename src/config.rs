@@ -20,6 +20,11 @@ fn dir() -> Option<PathBuf> {
     Some(base.join("rust-chat"))
 }
 
+/// En fil i mappa der klienten husker ting (til vindusplasseringen i appen).
+pub fn file(name: &str) -> Option<PathBuf> {
+    Some(dir()?.join(name))
+}
+
 /// Skriver en fil som bare du kan lese (på Mac og Linux).
 fn write_private(path: &PathBuf, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -32,6 +37,17 @@ fn write_private(path: &PathBuf, contents: &str) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+/// Skriver `name` i innstillingsmappa så bare du kan lese den, og bytter ut den
+/// gamle i ett steg, så et avbrudd aldri etterlater en halv fil.
+pub fn save_private(name: &str, contents: &str) -> std::io::Result<()> {
+    let Some(path) = file(name) else {
+        return Ok(());
+    };
+    let tmp = path.with_extension("tmp");
+    write_private(&tmp, contents)?;
+    std::fs::rename(&tmp, &path)
 }
 
 fn tokens_path() -> Option<PathBuf> {

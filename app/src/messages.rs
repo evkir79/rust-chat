@@ -5,15 +5,18 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use eframe::egui::{
     self, Color32, Rect, Sense, Shape, TextFormat, TextureHandle, TextureOptions, Vec2, pos2,
     text::LayoutJob, vec2,
 };
 use rust_chat::protocol::Attachment;
 
+use crate::app::outbox::Shown;
 use crate::media;
-use crate::state::{Chat, Kind, Msg};
+use crate::memo;
+use crate::sound;
+use crate::state::{Chat, Kind, Msg, is_new};
 use crate::theme::{self, mono, p};
 
 const SIZE: f32 = 13.5;
@@ -66,9 +69,35 @@ fn date_line(ts: i64) -> String {
     )
 }
 
-fn same_day(a: i64, b: i64) -> bool {
-    let d = |ts| Local.timestamp_opt(ts, 0).single().map(|t| t.date_naive());
-    d(a) == d(b)
+/// Husker hvor det sist brukte døgnet begynner og slutter. Å slå opp lokal tid
+/// for hver melding i hvert bilde koster mer enn alt annet i lange samtaler.
+#[derive(Default)]
+struct Day {
+    span: std::ops::Range<i64>,
+    date: Option<NaiveDate>,
+}
+
+impl Day {
+    fn date(&mut self, ts: i64) -> Option<NaiveDate> {
+        if !self.span.contains(&ts) {
+            self.date = Local.timestamp_opt(ts, 0).single().map(|t| t.date_naive());
+            let midnight = |d: NaiveDate| {
+                let t = d.and_hms_opt(0, 0, 0)?.and_local_timezone(Local);
+                Some(t.earliest()?.timestamp())
+            };
+            // Mangler midnatt (sommertid i noen land), huskes bare dette tidspunktet.
+            self.span = self
+                .date
+                .and_then(|d| Some(midnight(d)?..midnight(d.succ_opt()?)?))
+                .filter(|s| s.contains(&ts))
+                .unwrap_or(ts..ts.saturating_add(1));
+        }
+        self.date
+    }
+
+    fn same(&mut self, a: i64, b: i64) -> bool {
+        self.date(a) == self.date(b)
+    }
 }
 
 /// Ferdig oppsatt tekst, med plassene der egne emojier og lenker havnet.
@@ -388,6 +417,8 @@ pub enum Click {
     View(Attachment),
     Save(Attachment),
     Play(Attachment),
+    /// Spill eller stopp en talemelding.
+    PlayMemo(Attachment),
     StopSound,
     Older,
 }
@@ -396,12 +427,56 @@ pub enum Click {
 #[derive(Default)]
 pub struct Log {
     textures: HashMap<u64, TextureHandle>,
-    /// Målte høyder, så meldinger utenfor skjermen ikke må settes opp på nytt.
-    heights: HashMap<u64, f32>,
+    /// Målte høyder, så meldinger utenfor skjermen ikke må settes opp på nytt,
+    /// med bredden som skal til for at høyden fortsatt stemmer (se [`need`]).
+    heights: HashMap<u64, (f32, f32)>,
     width: f32,
+    /// Bredden er nettopp endret: når høydene skal ryddes, og det smaleste siden sist.
+    settle: Option<(f64, f32)>,
+    day: Day,
     /// Rull til denne meldingen, og marker den til tidspunktet.
     pub jump: Option<u64>,
+    /// Rull til «nye meldinger»-streken neste gang den tegnes.
+    pub to_new: bool,
     flash: Option<(u64, f64)>,
+    /// Talemeldingen som spilles: nøkkel og hvor langt den er kommet.
+    pub playing: Option<(String, std::sync::Arc<sound::Progress>)>,
+}
+
+/// Så lenge etter siste breddeendring måles meldingene utenfor skjermen på nytt.
+const SETTLE: f64 = 0.25;
+
+impl Log {
+    /// Hvor langt talemeldingen `key` er spilt, hvis det er den som spilles.
+    pub fn part(&self, key: &str) -> Option<f32> {
+        let (k, progress) = self.playing.as_ref()?;
+        (k == key).then(|| progress.part())
+    }
+
+    /// Mens man drar i vinduet, brukes de gamle høydene utenfor skjermen, ellers
+    /// ville alt blitt satt opp på nytt i hvert bilde. Når bredden står stille,
+    /// måles det som brytes (eller kan komme til å brytes) på nytt én gang.
+    fn resize(&mut self, ui: &egui::Ui, now: f64) {
+        let width = ui.available_width();
+        if (self.width - width).abs() > 0.5 {
+            if !self.heights.is_empty() {
+                let narrowest = self.settle.map_or(self.width, |s| s.1.min(self.width));
+                self.settle = Some((now + SETTLE, narrowest.min(width)));
+            }
+            self.width = width;
+        }
+        let Some((at, narrowest)) = self.settle else {
+            return;
+        };
+        // Skal det rulles til et bestemt sted, må høydene være riktige nå.
+        if now >= at || self.jump.is_some() || self.to_new {
+            self.heights.retain(|_, (_, need)| *need <= narrowest);
+            self.settle = None;
+        } else {
+            let wait = std::time::Duration::from_secs_f64(at - now);
+            ui.ctx().request_repaint_after(wait);
+        }
+    }
 }
 
 /// Alt som påvirker høyden til en melding.
@@ -422,6 +497,37 @@ fn layout_key(msg: &Msg, grouped: bool, loaded: bool, assets: usize) -> u64 {
     h.finish()
 }
 
+/// Hvor bred loggen må være for at ingen linje i meldingen brytes. Slike
+/// meldinger er like høye etter at vindusbredden er endret. Svaret skal heller
+/// være for stort enn for lite; uendelig betyr «mål på nytt».
+fn need(msg: &Msg, cw: f32) -> f32 {
+    // Tid, navnekolonne og strek, og litt å gå på.
+    const PREFIX: usize = NAME_COLS + 14;
+    let file = msg.extra.file.is_some();
+    // Emojier og klistremerker alene tegnes større enn teksten de er skrevet med.
+    if file || msg.image.is_some() || msg.text.trim_start().starts_with(':') {
+        return f32::INFINITY;
+    }
+    let mut longest = 0;
+    for line in msg.text.split(['\n', '\u{2028}']) {
+        let mut cols = 0;
+        for ch in line.chars() {
+            // Tegn herfra og opp kan være bredere enn en bokstav.
+            if ch >= '\u{2000}' {
+                return f32::INFINITY;
+            }
+            cols += 1;
+        }
+        longest = longest.max(cols);
+    }
+    if msg.kind == Kind::Action {
+        longest += msg.from.as_ref().map_or(0, |f| f.name.chars().count() + 1);
+    }
+    let text = (PREFIX + longest) as f32 * cw;
+    let reactions = PREFIX as f32 * cw + msg.extra.reactions.len() as f32 * 50.0;
+    text.max(reactions)
+}
+
 /// Emojinavnene hvis meldingen bare består av egne emojier (høyst seks).
 fn only_emojis<'a>(text: &'a str, chat: &Chat) -> Option<Vec<&'a str>> {
     let (mut rest, mut names) = (text.trim(), Vec::new());
@@ -434,7 +540,13 @@ fn only_emojis<'a>(text: &'a str, chat: &Chat) -> Option<Vec<&'a str>> {
 }
 
 /// Tegner meldingene. Gir det brukeren klikket på.
-pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<Click> {
+pub fn list(
+    ui: &mut egui::Ui,
+    msgs: &[Msg],
+    chat: &Chat,
+    log: &mut Log,
+    new_from: Option<u64>,
+) -> Vec<Click> {
     let c = p();
     let mut clicks = Vec::new();
     let me = chat.my_name().to_string();
@@ -442,15 +554,22 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
     let mut animating = false;
     let cw = ui.fonts_mut(|f| f.glyph_width(&mono(SIZE), 'M'));
     let mut prev: Option<&Msg> = None;
-    if (log.width - ui.available_width()).abs() > 0.5 {
-        log.width = ui.available_width();
+    log.resize(ui, now);
+    if log.playing.as_ref().is_some_and(|(_, p)| p.done()) {
+        log.playing = None;
+    }
+    animating |= log.playing.is_some();
+    // Taket må være større enn samtalen, ellers måles alt på nytt i hvert bilde.
+    if log.heights.len() > 2 * msgs.len().max(10_000) {
         log.heights.clear();
     }
-    if log.heights.len() > 20_000 {
-        log.heights.clear();
+    // Bilder fra `/bilde` lages på nytt fra pikslene, så de trenger ikke samles opp.
+    if log.textures.len() > 200 {
+        log.textures.clear();
     }
 
     ui.add_space(8.0);
+    let mut new_from = new_from;
     for msg in msgs {
         let blocked = |m: &Msg| {
             m.from
@@ -460,7 +579,7 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
         if !chat.blocked.is_empty() && blocked(msg) {
             continue;
         }
-        if prev.is_none_or(|p| !same_day(p.ts, msg.ts)) && msg.ts > 0 {
+        if prev.is_none_or(|p| !log.day.same(p.ts, msg.ts)) && msg.ts > 0 {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let w = ui.available_width();
@@ -471,13 +590,27 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
             });
             ui.add_space(4.0);
         }
-        let grouped = msg.extra.reply.is_none()
+        let first_new = new_from.is_some_and(|since| is_new(msg, since, &me));
+        if first_new {
+            new_from = None;
+            let line = ui.horizontal(|ui| {
+                let label = " nye meldinger ";
+                let cols = (ui.available_width() / cw) as usize;
+                let line = "─".repeat(cols.saturating_sub(label.len() + 3));
+                ui.label(egui::RichText::new(format!(" {line}{label}──")).color(c.hot));
+            });
+            if std::mem::take(&mut log.to_new) {
+                ui.scroll_to_rect(line.response.rect, Some(egui::Align::TOP));
+            }
+        }
+        let grouped = !first_new
+            && msg.extra.reply.is_none()
             && prev.is_some_and(|p| {
                 matches!(p.kind, Kind::Chat | Kind::Private { .. })
                     && matches!(msg.kind, Kind::Chat | Kind::Private { .. })
                     && p.from.as_ref().map(|f| &f.name) == msg.from.as_ref().map(|f| &f.name)
                     && msg.ts - p.ts < 300
-                    && same_day(p.ts, msg.ts)
+                    && log.day.same(p.ts, msg.ts)
             });
         prev = Some(msg);
 
@@ -491,10 +624,9 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
         let key = layout_key(msg, grouped, loaded, chat.assets.len());
         let jump = msg.extra.id > 0 && log.jump == Some(msg.extra.id);
         let clip = ui.clip_rect();
-        if let Some(h) = log.heights.get(&key)
+        if let Some(&(h, _)) = log.heights.get(&key)
             && (top + h < clip.top() - 200.0 || top > clip.bottom() + 200.0)
         {
-            let h = *h;
             if jump {
                 let r = Rect::from_min_size(pos2(clip.left(), top), vec2(10.0, h));
                 ui.scroll_to_rect(r, Some(egui::Align::Center));
@@ -616,7 +748,7 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
 
         let bottom = ui.cursor().min.y;
         if shown == usize::MAX {
-            log.heights.insert(key, bottom - top);
+            log.heights.insert(key, (bottom - top, need(msg, cw)));
         }
         let rect = Rect::from_min_max(
             pos2(ui.max_rect().left(), top - 1.0),
@@ -645,6 +777,9 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
             toolbar(ui, rect, msg, chat, &me, &mut clicks);
         }
     }
+    if !msgs.is_empty() {
+        log.to_new = false;
+    }
     log.jump = None; // finnes den ikke her, skal den ikke dukke opp senere
     ui.add_space(10.0);
     if animating {
@@ -652,6 +787,119 @@ pub fn list(ui: &mut egui::Ui, msgs: &[Msg], chat: &Chat, log: &mut Log) -> Vec<
             .request_repaint_after(std::time::Duration::from_millis(33));
     }
     clicks
+}
+
+/// En melding som ikke er bekreftet ennå.
+pub struct Outgoing<'a> {
+    pub id: u64,
+    pub ts: i64,
+    pub shown: &'a Shown,
+    /// Hvorfor den ikke ble sendt.
+    pub failed: Option<&'a str>,
+    pub confirmed: bool,
+    /// Skrevet et sted som ikke finnes lenger.
+    pub elsewhere: Option<&'a str>,
+    pub encrypted: bool,
+}
+
+pub enum OutClick {
+    Retry,
+    Remove,
+    Copy(String),
+}
+
+/// Egne meldinger på vei, under de andre og i samme kolonner. `last` er den
+/// siste ekte meldingen, så navnet ikke gjentas.
+pub fn outgoing(
+    ui: &mut egui::Ui,
+    chat: &Chat,
+    last: Option<&Msg>,
+    rows: &[Outgoing],
+) -> Option<(u64, OutClick)> {
+    let c = p();
+    let me = chat.me.as_ref()?;
+    let cw = ui.fonts_mut(|f| f.glyph_width(&mono(SIZE), 'M'));
+    let mut clicked = None;
+    let mut grouped = last.is_some_and(|m| {
+        matches!(m.kind, Kind::Chat | Kind::Private { .. })
+            && m.from.as_ref().is_some_and(|f| f.name == me.name)
+            && rows.first().is_some_and(|o| o.ts - m.ts < 300)
+    });
+    // Lista over meldinger har alt lagt igjen en marg nederst.
+    ui.add_space(-10.0);
+    for o in rows {
+        let grouped_here = grouped && o.shown.reply.is_none() && o.elsewhere.is_none();
+        grouped = o.elsewhere.is_none();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(cw);
+            let time = if grouped_here {
+                "     ".to_string()
+            } else {
+                clock(o.ts)
+            };
+            ui.label(egui::RichText::new(time).color(c.faint));
+            ui.add_space(cw * 2.0);
+            if grouped_here {
+                ui.label(" ".repeat(NAME_COLS));
+            } else {
+                ui.label(name_label(chat, me));
+            }
+            ui.label(egui::RichText::new(" │ ").color(c.line));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                let small = |text: String, color| egui::RichText::new(text).small().color(color);
+                if let Some(place) = o.elsewhere {
+                    ui.label(small(format!("skrevet i {place}"), c.hot));
+                }
+                if let Some((name, text)) = &o.shown.reply {
+                    let line = format!("┌ {name}: {}", plain(text, 90));
+                    ui.add(egui::Label::new(small(line, c.dim)).truncate());
+                }
+                // Blek til den er bekreftet.
+                let color = if o.confirmed { c.text } else { c.dim };
+                if !o.shown.text.is_empty() {
+                    show_rich(
+                        ui,
+                        rich(&o.shown.text, color, &me.name, Some(chat)),
+                        usize::MAX,
+                        chat,
+                    );
+                }
+                if let Some(file) = &o.shown.file {
+                    ui.label(egui::RichText::new(format!("▤ {file}")).color(color));
+                }
+                let lock = if o.encrypted { "[e2e] " } else { "" };
+                match o.failed {
+                    None if o.confirmed => {}
+                    None => {
+                        ui.label(small(format!("{lock}sendes …"), c.faint));
+                    }
+                    Some(why) => {
+                        ui.add(
+                            egui::Label::new(small(format!("{lock}ikke sendt: {why}"), c.hot))
+                                .wrap(),
+                        );
+                        ui.horizontal(|ui| {
+                            if o.elsewhere.is_some() {
+                                if small_button(ui, "kopier").clicked() {
+                                    clicked = Some((o.id, OutClick::Copy(o.shown.text.clone())));
+                                }
+                            } else if small_button(ui, "prøv igjen").clicked() {
+                                clicked = Some((o.id, OutClick::Retry));
+                            }
+                            ui.add_space(8.0);
+                            if small_button(ui, "fjern").clicked() {
+                                clicked = Some((o.id, OutClick::Remove));
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+    ui.add_space(10.0);
+    clicked
 }
 
 /// Navnet høyrejustert i kolonnen, i stilen brukeren har valgt.
@@ -801,6 +1049,35 @@ fn body(
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             clicks.push(Click::View(f.clone()));
         }
+    } else if let Some(f) = file.filter(|f| memo::is_memo(&f.name, f.size)) {
+        // Får ikke «last ned» plass ved siden av, havner den på neste linje.
+        ui.horizontal_wrapped(|ui| {
+            // Lyden hentes først når meldingen faktisk vises.
+            let next = Rect::from_min_size(ui.cursor().min, vec2(PLAYER_W, PLAYER_H));
+            let clip = if ui.is_rect_visible(next) {
+                media::memo(ui.ctx(), &f.id)
+            } else {
+                Ok(None)
+            };
+            match clip {
+                Ok(clip) => {
+                    let secs = clip
+                        .as_ref()
+                        .map_or(f.size.saturating_sub(44) as f32 / 32_000.0, |c| c.secs);
+                    let bars = clip.as_ref().map(|c| &c.bars);
+                    if memo_player(ui, secs, bars, log.part(&f.id)).clicked() {
+                        clicks.push(Click::PlayMemo(f.clone()));
+                    }
+                }
+                Err(()) => {
+                    ui.label(egui::RichText::new("♪ talemeldingen kan ikke spilles").color(c.dim));
+                }
+            }
+            ui.add_space(8.0);
+            if small_button(ui, "last ned").clicked() {
+                clicks.push(Click::Save(f.clone()));
+            }
+        });
     } else if let Some(f) = file {
         ui.horizontal(|ui| {
             let icon = if media::is_audio(&f.name) {
@@ -830,20 +1107,77 @@ fn body(
     }
 }
 
+const PLAYER_W: f32 = 270.0;
+const PLAYER_H: f32 = 26.0;
+
+/// Spill/stopp, bølgeform og tid. `part` er satt mens den spilles. Uten
+/// `bars` er lyden ikke hentet ennå.
+pub fn memo_player(
+    ui: &mut egui::Ui,
+    secs: f32,
+    bars: Option<&[f32; memo::BARS]>,
+    part: Option<f32>,
+) -> egui::Response {
+    let c = p();
+    // I smale vinduer krymper bølgeformen, så «last ned» får plass ved siden av.
+    let room = ui.available_width();
+    let width = (room - 100.0).clamp(150.0, PLAYER_W).min(room.max(110.0));
+    let (rect, r) = ui.allocate_exact_size(vec2(width, PLAYER_H), Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3, c.panel);
+    let color = if r.hovered() { c.hot } else { c.accent };
+    let icon = pos2(rect.left() + 14.0, rect.center().y);
+    if part.is_some() {
+        let square = Rect::from_center_size(icon, Vec2::splat(9.0));
+        painter.rect_filled(square, 1, color);
+    } else {
+        let points = vec![
+            icon + vec2(-4.0, -6.0),
+            icon + vec2(6.0, 0.0),
+            icon + vec2(-4.0, 6.0),
+        ];
+        painter.add(Shape::convex_polygon(points, color, egui::Stroke::NONE));
+    }
+    let step = (width - 80.0) / memo::BARS as f32;
+    for i in 0..memo::BARS {
+        let h = bars.map_or(0.0, |b| b[i]).clamp(0.0, 1.0) * 18.0 + 2.0;
+        let x = rect.left() + 28.0 + i as f32 * step;
+        let bar = Rect::from_center_size(pos2(x, rect.center().y), vec2(step * 0.65, h));
+        let played = part.is_some_and(|p| (i as f32) < p * memo::BARS as f32);
+        painter.rect_filled(bar, 1, if played { c.accent } else { c.faint });
+    }
+    let shown = part.map_or(secs, |p| p * secs);
+    painter.text(
+        rect.right_center() - vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        memo::time(shown),
+        mono(12.0),
+        c.text,
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Knappen inne i loggen: som `tbtn` ellers, bare mindre.
 fn small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let c = p();
-    let r = ui.add(
-        egui::Label::new(
-            egui::RichText::new(format!("[ {text} ]"))
-                .small()
-                .color(c.accent),
-        )
-        .sense(Sense::click()),
-    );
-    if r.hovered() {
-        ui.painter()
-            .rect_filled(r.rect.expand(1.0), 1, theme::alpha(c.accent, 40));
+    let label = format!("[ {text} ]");
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.clone(), font.clone(), c.dim);
+    let (rect, r) = ui.allocate_exact_size(galley.size(), Sense::click());
+    let mut color = c.dim;
+    if r.hovered() || r.has_focus() {
+        color = c.accent;
+        ui.painter().rect_filled(rect.expand(1.0), 1, c.select);
     }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        color,
+    );
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -987,7 +1321,12 @@ fn toolbar(
         buttons.push(("✎", "rediger", Click::Edit(id)));
     }
     if mine || (!private && chat.moderates()) {
-        buttons.push(("✖", "slett (shift = uten å spørre)", Click::Delete(id)));
+        let tip = if ui.input(|i| i.modifiers.shift) {
+            "slett nå, uten å spørre (kan ikke angres)"
+        } else {
+            "slett (shift = uten å spørre)"
+        };
+        buttons.push(("✖", tip, Click::Delete(id)));
     }
     let size = vec2(26.0, 22.0);
     let w = size.x * buttons.len() as f32 + 6.0;
@@ -1017,7 +1356,12 @@ fn toolbar(
             egui::Align2::CENTER_CENTER,
             icon,
             mono(13.0),
-            if resp.hovered() { c.accent } else { c.dim },
+            match (&click, shift) {
+                // Med Shift slettes det uten spørsmål; da skal knappen se farlig ut.
+                (Click::Delete(_), true) => c.err,
+                _ if resp.hovered() => c.accent,
+                _ => c.dim,
+            },
         );
         if resp.clicked() {
             clicks.push(match click {
@@ -1080,5 +1424,182 @@ mod tests {
             Some(2)
         );
         assert_eq!(only_emojis(":krabbe: hei", &chat), None);
+    }
+
+    /// En logg uten vindu, rullet slik den er i chatten.
+    struct Screen {
+        ctx: egui::Context,
+        chat: Chat,
+        log: Log,
+        time: f64,
+        new_from: Option<u64>,
+        /// Tekstene som ble tegnet innenfor vinduet i siste bilde.
+        seen: Vec<String>,
+    }
+
+    impl Screen {
+        fn new(msgs: usize) -> Self {
+            let ctx = egui::Context::default();
+            theme::fonts(&ctx);
+            let messages = (0..msgs)
+                .map(|i| msg(i, &format!("melding-{i};")))
+                .collect();
+            let chat = Chat {
+                messages,
+                ..Default::default()
+            };
+            Self {
+                ctx,
+                chat,
+                log: Log::default(),
+                time: 1.0,
+                new_from: None,
+                seen: Vec::new(),
+            }
+        }
+
+        fn frames(&mut self, n: usize, width: f32) {
+            for _ in 0..n {
+                self.time += 1.0 / 60.0;
+                let size = vec2(width, 600.0);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(self.time),
+                    ..Default::default()
+                };
+                let ctx = self.ctx.clone();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            list(
+                                ui,
+                                &self.chat.messages,
+                                &self.chat,
+                                &mut self.log,
+                                self.new_from,
+                            )
+                        });
+                });
+                out.textures_delta.clear();
+                self.seen = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) if screen.contains(t.pos) && s.clip_rect.contains(t.pos) => {
+                            Some(t.galley.text().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+
+        fn sees(&self, text: &str) -> bool {
+            self.seen.iter().any(|t| t.contains(text))
+        }
+    }
+
+    fn msg(i: usize, text: &str) -> Msg {
+        Msg {
+            from: Some(rust_chat::Profile {
+                name: ["Kari", "Ola"][i / 3 % 2].into(),
+                color: "cyan".into(),
+            }),
+            text: text.into(),
+            ts: 1_700_000_000 + i as i64 * 60,
+            kind: Kind::Chat,
+            image: None,
+            mention: false,
+            extra: rust_chat::protocol::Extra {
+                id: i as u64 + 1,
+                ..Default::default()
+            },
+            arrived: 0.0,
+        }
+    }
+
+    #[test]
+    fn scrolls_to_the_right_place_also_after_a_resize() {
+        let mut s = Screen::new(400);
+        // Noen lange, som brytes forskjellig etter bredden.
+        for i in (0..400).step_by(3) {
+            s.chat.messages[i].text = format!("melding-{i}; {}", "og så videre ".repeat(12));
+        }
+        s.frames(4, 900.0);
+        assert!(s.sees("melding-399;") && !s.sees("melding-100;"));
+        s.log.jump = Some(101);
+        s.frames(40, 900.0);
+        assert!(s.sees("melding-100;"), "{:?}", s.seen);
+        // Smalere vindu, og hopp til et annet sted før det har falt til ro.
+        s.frames(2, 640.0);
+        s.log.jump = Some(301);
+        s.frames(40, 640.0);
+        assert!(s.sees("melding-300;"), "{:?}", s.seen);
+        s.new_from = Some(msg(200, "").ts as u64 * 1_000_000);
+        // Uten id teller klokkeslettet.
+        for m in &mut s.chat.messages {
+            m.extra.id = 0;
+        }
+        s.log.to_new = true;
+        s.frames(40, 700.0);
+        assert!(s.sees("nye meldinger") && s.sees("melding-201;"));
+    }
+
+    #[test]
+    fn stays_at_the_bottom_while_the_window_is_dragged() {
+        let mut s = Screen::new(400);
+        for m in &mut s.chat.messages {
+            m.text += &" og så videre".repeat(8);
+        }
+        s.frames(4, 900.0);
+        for i in 0..20 {
+            s.frames(1, 900.0 - 12.0 * i as f32);
+        }
+        s.frames(40, 660.0);
+        assert!(s.sees("melding-399;"));
+        assert!(s.log.settle.is_none());
+    }
+
+    #[test]
+    fn unwrapped_messages_keep_their_height() {
+        let mut s = Screen::new(6);
+        s.chat.messages[0].text = "a".repeat(40);
+        s.chat.messages[1].text = "**fet** og `kode`\u{2028}> sitat ".to_string() + &"x".repeat(30);
+        s.chat.messages[2].kind = Kind::Action;
+        s.chat.messages[3].extra.reactions = vec![Default::default(); 7];
+        s.frames(3, 1400.0);
+        let wide: Vec<(u64, f32, f32)> =
+            s.log.heights.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
+        assert_eq!(wide.len(), 6);
+        // Akkurat så bredt som de sier de trenger, skal de være like høye.
+        let need = wide.iter().map(|w| w.2).fold(0.0, f32::max);
+        assert!(need < 1400.0, "{need}");
+        for (key, height, need) in wide {
+            s.log = Log::default();
+            s.frames(3, need);
+            assert_eq!(s.log.heights[&key].0, height, "bredde {need}");
+        }
+        assert!(need_of("hei 👋").is_infinite() && need_of(":krabbe:").is_infinite());
+    }
+
+    fn need_of(text: &str) -> f32 {
+        need(&msg(0, text), 8.0)
+    }
+
+    #[test]
+    fn remembers_days_correctly() {
+        let mut day = Day::default();
+        let date = |ts| Local.timestamp_opt(ts, 0).single().map(|t| t.date_naive());
+        // Frem og tilbake over flere døgn og begge sommertidsskiftene.
+        for start in [1_700_000_000, 1_711_800_000, 1_729_900_000] {
+            for i in (0..300).chain((0..300).rev()) {
+                let ts = start + i * 977;
+                assert_eq!(day.date(ts), date(ts), "{ts}");
+            }
+        }
+        assert_eq!(day.date(i64::MAX), None);
     }
 }

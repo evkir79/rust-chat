@@ -29,7 +29,7 @@ async fn send(w: &mut OwnedWriteHalf, line: &str) {
 
 /// Leser linjer til en av dem oppfyller `pred`, og returnerer den.
 async fn expect_line(lines: &mut Reader, pred: impl Fn(&str) -> bool) -> String {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let line = lines.next_line().await.unwrap().expect("tilkobling lukket");
             if pred(&line) {

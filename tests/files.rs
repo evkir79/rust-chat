@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(30);
 
 struct Server {
     addr: SocketAddr,
@@ -24,13 +24,24 @@ impl Drop for Server {
     }
 }
 
+/// En ledig port for både TCP og UDP. Tester som kjører samtidig, kan ha tatt
+/// det samme nummeret for UDP, og da prøver vi et nytt.
+async fn both_ports() -> (TcpListener, quinn::Endpoint, SocketAddr) {
+    for _ in 0..50 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        if let Ok(endpoint) = quic::server_endpoint(addr) {
+            return (listener, endpoint, addr);
+        }
+    }
+    panic!("fant ingen port som var ledig for både TCP og UDP");
+}
+
 async fn start(limits: Limits, tuning: Tuning) -> Server {
     let dir = std::env::temp_dir().join(format!("rust-chat-ft-{}", rand::random::<u64>()));
     let files = Files::open_with(&dir, limits, tuning).unwrap();
     let hub = Hub::new().with_files(files.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let endpoint = quic::server_endpoint(addr).unwrap();
+    let (listener, endpoint, addr) = both_ports().await;
     tokio::spawn(tcp::run(listener, hub.clone()));
     tokio::spawn(quic::run(endpoint, hub));
     Server { addr, files, dir }
@@ -222,7 +233,8 @@ async fn stalled_upload_times_out() {
 #[tokio::test]
 async fn bad_reused_and_expired_tickets() {
     let tuning = Tuning {
-        ticket_ttl: Duration::from_millis(100),
+        // Romslig nok til at den gyldige billetten rekkes på en treg maskin.
+        ticket_ttl: Duration::from_secs(3),
         ..Tuning::default()
     };
     let s = start(Limits::default(), tuning).await;
@@ -233,7 +245,7 @@ async fn bad_reused_and_expired_tickets() {
     let err = tcp_upload(&s, &ticket, data(3)).await.unwrap_err();
     assert!(err.to_string().contains("billett"), "{err}");
     let ticket = s.files.reserve("a", "x", 3).unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(tuning.ticket_ttl + Duration::from_millis(200)).await;
     assert!(tcp_upload(&s, &ticket, data(3)).await.is_err());
 }
 

@@ -11,12 +11,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::protocol::{Card, Conversation, Event, Extra, Profile};
 
@@ -25,20 +27,46 @@ pub const MAX_PASSWORD: usize = 128;
 /// Så mange DM-er sendes når du åpner en samtale.
 const DM_PAGE: usize = 200;
 
+/// Kjører argon2 uten å stanse resten av chatten. `block_in_place` flytter de
+/// andre oppgavene til en annen tråd mens denne regner. Hver utregning bruker
+/// 19 MB, så bare noen få får regne samtidig.
+fn heavy<T>(work: impl FnOnce() -> T) -> T {
+    static BUSY: Mutex<usize> = Mutex::new(0);
+    static FREE: Condvar = Condvar::new();
+    let run = || {
+        let max = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut busy = FREE
+            .wait_while(busy, |n| *n >= max)
+            .unwrap_or_else(|e| e.into_inner());
+        *busy += 1;
+        drop(busy);
+        let result = work();
+        *BUSY.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        FREE.notify_one();
+        result
+    };
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(run),
+        _ => run(),
+    }
+}
+
 /// Lager en argon2id-hash av passordet. Tar bevisst litt tid (titalls millisekunder),
 /// så den bør kalles uten at noen lås holdes.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
-    let hash = Argon2::default()
-        .hash_password(password.as_bytes())
+    let hash = heavy(|| Argon2::default().hash_password(password.as_bytes()))
         .map_err(|e| anyhow::anyhow!("kunne ikke hashe passordet: {e}"))?;
     Ok(hash.to_string())
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| {
-        Argon2::default()
-            .verify_password(password.as_bytes(), &h)
-            .is_ok()
+        heavy(|| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &h)
+                .is_ok()
+        })
     })
 }
 
@@ -65,6 +93,12 @@ pub struct Account {
     /// Tidspunktet du sist leste samtalen med hver person.
     #[serde(default)]
     last_read: BTreeMap<String, i64>,
+    /// Meldings-id-en du sist hadde lest til, per rom.
+    #[serde(default)]
+    rooms_read: BTreeMap<String, u64>,
+    /// Rom uten eget merke regnes som leste fram til hit. 0 = har aldri spurt om uleste.
+    #[serde(default)]
+    rooms_since: u64,
     /// Profilkortet brukeren har designet.
     #[serde(default)]
     pub card: Card,
@@ -146,6 +180,13 @@ pub(crate) fn only_owner(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Tvinger en ferdig skrevet fil ned på disken. Windows krever skrivetilgang.
+pub(crate) fn sync_file(path: &Path) {
+    if let Ok(f) = OpenOptions::new().write(true).open(path) {
+        let _ = f.sync_all();
+    }
 }
 
 /// Linjene i filen. Ugyldig UTF-8 erstattes, så én ødelagt linje ikke skjuler resten.
@@ -253,6 +294,16 @@ impl Accounts {
         }
     }
 
+    /// Ber operativsystemet skrive kontoer og DM-er til disken.
+    pub(crate) fn sync(&self) {
+        if let Some(f) = &self.dm_file {
+            let _ = f.sync_all();
+        }
+        if let Some(path) = &self.users_path {
+            sync_file(path);
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&Account> {
         self.users.get(&key(name))
     }
@@ -272,6 +323,8 @@ impl Accounts {
                 tokens: Vec::new(),
                 key: None,
                 last_read: BTreeMap::new(),
+                rooms_read: BTreeMap::new(),
+                rooms_since: 0,
                 card: Card::default(),
                 friends: BTreeSet::new(),
                 requests: BTreeSet::new(),
@@ -533,9 +586,43 @@ impl Accounts {
             .collect()
     }
 
+    /// Har `from` sendt `to` en melding merket `nonce` blant de siste `back`?
+    pub fn has_sent(&self, from: &str, to: &str, nonce: u64, back: usize) -> bool {
+        let (from, to) = (key(from), key(to));
+        self.dms
+            .iter()
+            .rev()
+            .take(back)
+            .any(|d| d.extra.nonce == nonce && key(&d.from) == from && key(&d.to) == to)
+    }
+
     pub fn mark_read(&mut self, me: &str, peer: &str, ts: i64) {
         if let Some(a) = self.users.get_mut(&key(me)) {
             a.last_read.insert(key(peer), ts);
+            self.save();
+        }
+    }
+
+    /// Hvor langt kontoen har lest i rommet. `None` før den har spurt om uleste.
+    pub fn room_read(&self, name: &str, room: &str) -> Option<u64> {
+        let a = self.get(name)?;
+        let own = a.rooms_read.get(room).copied().unwrap_or(0);
+        (a.rooms_since > 0).then(|| own.max(a.rooms_since))
+    }
+
+    /// Første gang: alt fram til `now` regnes som lest.
+    pub fn start_room_reads(&mut self, name: &str, now: u64) {
+        if let Some(a) = self.users.get_mut(&key(name))
+            && a.rooms_since == 0
+        {
+            a.rooms_since = now;
+            self.save();
+        }
+    }
+
+    pub fn mark_room_read(&mut self, name: &str, room: &str, id: u64) {
+        if let Some(a) = self.users.get_mut(&key(name)) {
+            a.rooms_read.insert(room.into(), id);
             self.save();
         }
     }

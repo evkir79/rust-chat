@@ -9,12 +9,14 @@ mod app;
 mod card;
 mod icon;
 mod media;
+mod memo;
 mod messages;
 mod net;
 mod screen;
 mod sound;
 mod state;
 mod theme;
+mod update;
 mod varsel;
 mod voice;
 
@@ -31,11 +33,20 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // Vindusstørrelse og plassering huskes, men aldri fra testvinduer.
+    let remember = app::remembers_window();
+    // Minstemålet oppgis i punkter, og de er større med stor tekst.
+    let zoom = app::size_from(rust_chat::config::setting("zoom").as_deref()) as f32 / 100.0;
+
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("Rust Chat")
+        .with_title(if app::testing() {
+            "Rust Chat (test)"
+        } else {
+            "Rust Chat"
+        })
         .with_app_id("rust-chat")
         .with_inner_size([1240.0, 780.0])
-        .with_min_inner_size([900.0, 560.0])
+        .with_min_inner_size(app::MIN_WINDOW / zoom)
         .with_icon(icon::icon_data_for(
             &rust_chat::config::setting("ikon").unwrap_or_default(),
         ));
@@ -48,6 +59,13 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        // eframe flytter vinduet inn igjen hvis skjermen det stod på er borte.
+        persist_window: remember,
+        persistence_path: rust_chat::config::file(if remember {
+            "vindu.ron"
+        } else {
+            "vindu-test.ron"
+        }),
         ..Default::default()
     };
     eframe::run_native(

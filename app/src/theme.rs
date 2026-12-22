@@ -24,7 +24,9 @@ pub struct Palette {
     /// Rammen rundt det som har fokus.
     pub line_hi: Color32,
     pub text: Color32,
+    /// Brødtekst som er mindre viktig: minst 4,5:1 mot bakgrunnen.
     pub dim: Color32,
+    /// Hjelpetekst og klokkeslett: minst 3:1.
     pub faint: Color32,
     /// Fosforfargen: overskrifter, markør, valgt.
     pub accent: Color32,
@@ -49,7 +51,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x8a6433),
         text: rgb(0xf2dcb0),
         dim: rgb(0xa88a60),
-        faint: rgb(0x5e4c36),
+        faint: rgb(0x7f6849),
         accent: rgb(0xffb000),
         hot: rgb(0xf77648),
         ok: rgb(0x9be37a),
@@ -64,7 +66,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x3e8a50),
         text: rgb(0xc6f5cf),
         dim: rgb(0x77aa82),
-        faint: rgb(0x3b5c43),
+        faint: rgb(0x4e7457),
         accent: rgb(0x39ff6a),
         hot: rgb(0xc8ff3c),
         ok: rgb(0x39ff6a),
@@ -79,7 +81,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x3f78a3),
         text: rgb(0xd4ecff),
         dim: rgb(0x80a0ba),
-        faint: rgb(0x3e566c),
+        faint: rgb(0x526c83),
         accent: rgb(0x5fd7ff),
         hot: rgb(0xb18cff),
         ok: rgb(0x7dffd2),
@@ -94,7 +96,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x7a55a8),
         text: rgb(0xe9dcff),
         dim: rgb(0xa08cc4),
-        faint: rgb(0x5a4a78),
+        faint: rgb(0x716091),
         accent: rgb(0xc07cff),
         hot: rgb(0xff7ac8),
         ok: rgb(0x8fe3a0),
@@ -109,7 +111,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0xa0456a),
         text: rgb(0xffdce9),
         dim: rgb(0xc48aa2),
-        faint: rgb(0x6e4458),
+        faint: rgb(0x8a5b70),
         accent: rgb(0xff7eb6),
         hot: rgb(0xffc27a),
         ok: rgb(0x9be3a8),
@@ -124,7 +126,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x9a3a3a),
         text: rgb(0xffd9d2),
         dim: rgb(0xc08880),
-        faint: rgb(0x6a403c),
+        faint: rgb(0x8c5c57),
         accent: rgb(0xff4d4d),
         hot: rgb(0xffa94d),
         ok: rgb(0x8fe08a),
@@ -139,7 +141,7 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x7a7a7a),
         text: rgb(0xececec),
         dim: rgb(0x9a9a9a),
-        faint: rgb(0x555555),
+        faint: rgb(0x696969),
         accent: rgb(0xffffff),
         hot: rgb(0xffb86b),
         ok: rgb(0x9be37a),
@@ -155,10 +157,10 @@ pub const PALETTES: [Palette; 8] = [
         line_hi: rgb(0x9a8a68),
         text: rgb(0x2b2418),
         dim: rgb(0x6a5c44),
-        faint: rgb(0x9a8e76),
+        faint: rgb(0x877a62),
         accent: rgb(0x9a4a00),
         hot: rgb(0xb23a12),
-        ok: rgb(0x2e7d32),
+        ok: rgb(0x2b6b2e),
         err: rgb(0xb3261e),
         select: rgb(0xe8dfc8),
     },
@@ -232,12 +234,12 @@ pub fn next_palette_name() -> String {
     names[(i + 1) % names.len()].to_string()
 }
 
-/// Er gjeldende palett lys (papir)?
 /// Skyggen bak vinduer over chatten.
 pub fn backdrop() -> Color32 {
     Color32::from_black_alpha(if is_light() { 70 } else { 160 })
 }
 
+/// Er gjeldende palett lys (papir)?
 pub fn is_light() -> bool {
     luminance(p().bg) > 0.4
 }
@@ -377,6 +379,7 @@ fn custom_palette(seed: Color32) -> Palette {
     let tint = if s < 0.08 { 0.0 } else { s.clamp(0.35, 1.0) };
     let bg = hsl(h, tint * 0.45, 0.035);
     let accent = readable_on(hsl(h, tint, l.clamp(0.6, 0.75)), bg, 4.5);
+    let select = hsl(h, tint * 0.5, 0.11);
     Palette {
         name: "egen",
         bg,
@@ -384,13 +387,14 @@ fn custom_palette(seed: Color32) -> Palette {
         line: hsl(h, tint * 0.4, 0.16),
         line_hi: hsl(h, tint * 0.45, 0.38),
         text: hsl(h, tint * 0.6, 0.9),
-        dim: hsl(h, tint * 0.35, 0.62),
-        faint: hsl(h, tint * 0.25, 0.36),
+        dim: readable_on(hsl(h, tint * 0.35, 0.62), select, 4.5),
+        // Hjelpetekst og klokkeslett må kunne leses.
+        faint: readable_on(hsl(h, tint * 0.25, 0.36), select, 3.1),
         accent,
-        hot: hsl(h + 0.45, 0.9, 0.65),
+        hot: readable_on(hsl(h + 0.45, 0.9, 0.65), bg, 4.5),
         ok: rgb(0x8fe3a0),
         err: rgb(0xff5c5c),
-        select: hsl(h, tint * 0.5, 0.11),
+        select,
     }
 }
 
@@ -495,6 +499,18 @@ pub fn fonts(ctx: &egui::Context) {
 /// En ramme som i terminalen: tynn kant med `title` bygd inn øverst til venstre
 /// og `right` øverst til høyre, f.eks. `╭─ #lobby ───── 3 her ─╮`.
 pub fn frame_title(painter: &egui::Painter, rect: Rect, title: &str, right: &str, focused: bool) {
+    frame_title_on(painter, rect, title, right, focused, p().bg);
+}
+
+/// Som [`frame_title`], for rammer på en annen flate enn bakgrunnen (vinduene).
+pub fn frame_title_on(
+    painter: &egui::Painter,
+    rect: Rect,
+    title: &str,
+    right: &str,
+    focused: bool,
+    under: Color32,
+) {
     let c = p();
     let stroke = Stroke::new(1.0, if focused { c.line_hi } else { c.line });
     painter.rect_stroke(
@@ -511,7 +527,7 @@ pub fn frame_title(painter: &egui::Painter, rect: Rect, title: &str, right: &str
         let size = galley.size();
         let x = if left { x } else { x - size.x };
         let r = Rect::from_min_size(pos2(x, rect.top() - size.y / 2.0), size);
-        painter.rect_filled(r, 0, c.bg);
+        painter.rect_filled(r, 0, under);
         painter.galley(r.min, galley, color);
     };
     label(
@@ -588,8 +604,14 @@ mod tests {
         let n = pal.name;
         assert!(contrast(pal.text, pal.bg) >= 4.5, "{n}: tekst");
         assert!(contrast(pal.text, pal.panel) >= 4.5, "{n}: tekst på panel");
-        assert!(contrast(pal.dim, pal.bg) >= 3.0, "{n}: dim");
-        assert!(contrast(pal.accent, pal.bg) >= 4.5, "{n}: aksent");
+        for (name, under) in [("bg", pal.bg), ("panel", pal.panel), ("valgt", pal.select)] {
+            assert!(contrast(pal.dim, under) >= 4.5, "{n}: dim på {name}");
+            assert!(contrast(pal.faint, under) >= 3.0, "{n}: faint på {name}");
+        }
+        for (name, col) in [("aksent", pal.accent), ("hot", pal.hot), ("ok", pal.ok)] {
+            assert!(contrast(col, pal.bg) >= 4.5, "{n}: {name}");
+        }
+        assert!(contrast(pal.err, pal.bg) >= 4.5, "{n}: feil");
     }
 
     #[test]

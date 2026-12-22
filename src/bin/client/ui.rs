@@ -2,18 +2,19 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use rust_chat::LOGO;
-use rust_chat::protocol::{CANVAS_H, CANVAS_W};
+use rust_chat::protocol::{CANVAS_H, CANVAS_W, NEWLINE};
 
-use crate::app::{App, Entry, canvas_color, color};
-use crate::markup;
+use crate::app::{App, canvas_color, color};
+use crate::log;
+use crate::select::Draft;
 use crate::theme::Theme;
 
 const SIDEBAR_WIDTH: u16 = 26;
-const PRIVATE: Color = Color::Rgb(200, 150, 255);
+pub const PRIVATE: Color = Color::Rgb(200, 150, 255);
 
 /// Hvor alt ligger på skjermen. Brukes både til tegning og til å forstå museklikk.
 pub struct Areas {
@@ -102,7 +103,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     let a = layout(frame.area(), app);
     draw_header(frame, a.header, a.big_logo, &app.theme);
-    draw_log(frame, a.log, app);
+    log::draw(frame, a.log, app);
     if let Some(r) = a.canvas {
         draw_canvas(frame, r, app);
     }
@@ -286,7 +287,7 @@ fn draw_header(frame: &mut Frame, area: Rect, big: bool, t: &Theme) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn rounded(title: Line<'static>, border: Color) -> Block<'static> {
+pub fn rounded(title: Line<'static>, border: Color) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border))
@@ -294,7 +295,7 @@ fn rounded(title: Line<'static>, border: Color) -> Block<'static> {
 }
 
 /// «kari skriver…» med prikker som går rundt.
-fn typing_line(app: &App) -> Option<Line<'static>> {
+pub fn typing_line(app: &App) -> Option<Line<'static>> {
     let names = app.typing_now();
     if names.is_empty() {
         return None;
@@ -310,167 +311,6 @@ fn typing_line(app: &App) -> Option<Line<'static>> {
             .fg(app.theme.accent)
             .italic(),
     ))
-}
-
-fn draw_log(frame: &mut Frame, area: Rect, app: &App) {
-    let t = &app.theme;
-    let (title, border, entries) = match &app.view {
-        Some(peer) => (
-            Line::from(vec![
-                format!(" ✉ {peer} ").fg(PRIVATE).bold(),
-                format!("· Esc tilbake til #{} ", app.room).fg(t.dim),
-            ]),
-            PRIVATE,
-            &app.dm_entries,
-        ),
-        None => (
-            Line::from(format!(" #{} ", app.room).fg(t.accent).bold()),
-            t.dim,
-            &app.entries,
-        ),
-    };
-    let mut block = rounded(title, border);
-    if app.view.is_none()
-        && let Some(typing) = typing_line(app)
-    {
-        block = block.title_bottom(typing);
-    }
-    let inner = block.inner(area);
-    let width = inner.width as usize;
-    let lines: Vec<Line> = entries
-        .iter()
-        .flat_map(|e| entry_lines(e, width, app))
-        .collect();
-
-    let visible = inner.height as usize;
-    let max_scroll = lines.len().saturating_sub(visible);
-    app.max_scroll.set(max_scroll);
-    let scroll = app.scroll.min(max_scroll);
-    if scroll > 0 {
-        block = block.title_bottom(
-            Line::from(format!(" ↓ {scroll} linjer under · End ").fg(t.dim)).right_aligned(),
-        );
-    }
-    let end = lines.len() - scroll;
-    let start = end.saturating_sub(visible);
-    let shown: Vec<Line> = lines[start..end].to_vec();
-    frame.render_widget(Paragraph::new(shown).block(block), area);
-}
-
-fn time_span(time: &str, t: &Theme) -> Span<'static> {
-    Span::styled(format!(" {time} "), Style::new().fg(t.dim))
-}
-
-fn entry_lines(e: &Entry, width: usize, app: &App) -> Vec<Line<'static>> {
-    let t = &app.theme;
-    let me = app.my_name();
-    let base = Style::new();
-    let with_prefix = |prefix: Vec<Span<'static>>, body: Vec<Span<'static>>| {
-        let indent: usize = prefix.iter().map(Span::width).sum();
-        let mut all = prefix;
-        all.extend(body);
-        markup::wrap(all, width, indent)
-    };
-    match e {
-        Entry::System { time, text } => with_prefix(
-            vec![time_span(time, t)],
-            vec![Span::styled(
-                format!("• {text}"),
-                Style::new().fg(t.dim).add_modifier(Modifier::ITALIC),
-            )],
-        ),
-        Entry::Chat {
-            time,
-            from,
-            text,
-            mine,
-            mention,
-        } => {
-            let c = color(&from.color);
-            let marker = match (mine, mention) {
-                (true, _) => Span::styled("▸ ", Style::new().fg(c)),
-                (_, true) => Span::styled("★ ", Style::new().fg(t.accent).bold()),
-                _ => Span::raw("  "),
-            };
-            with_prefix(
-                vec![
-                    time_span(time, t),
-                    marker,
-                    Span::styled(from.name.clone(), Style::new().fg(c).bold()),
-                    Span::raw("  "),
-                ],
-                markup::render(text, base, t, me),
-            )
-        }
-        Entry::Action { time, from, text } => {
-            let c = color(&from.color);
-            with_prefix(
-                vec![
-                    time_span(time, t),
-                    Span::styled("✦ ", Style::new().fg(t.accent)),
-                    Span::styled(format!("{} ", from.name), Style::new().fg(c).bold()),
-                ],
-                markup::render(text, base.add_modifier(Modifier::ITALIC), t, me),
-            )
-        }
-        Entry::Private {
-            time,
-            from,
-            to,
-            text,
-            mine,
-            encrypted,
-        } => {
-            let icon = if *encrypted { "🔒 " } else { "✉ " };
-            let who = if *mine {
-                format!("du → {to}  ")
-            } else {
-                format!("{} → deg  ", from.name)
-            };
-            with_prefix(
-                vec![
-                    time_span(time, t),
-                    Span::styled(icon, Style::new().fg(PRIVATE)),
-                    Span::styled(who, Style::new().fg(PRIVATE).bold()),
-                ],
-                markup::render(text, base.fg(PRIVATE), t, me),
-            )
-        }
-        Entry::Image {
-            time,
-            from,
-            w,
-            h,
-            pixels,
-        } => {
-            let mut out = vec![Line::from(vec![
-                time_span(time, t),
-                Span::styled("🖼  ", Style::new().fg(t.accent)),
-                Span::styled(
-                    from.name.clone(),
-                    Style::new().fg(color(&from.color)).bold(),
-                ),
-                Span::styled(" delte et bilde", Style::new().fg(t.dim)),
-            ])];
-            let px = |x: u16, y: u16| {
-                let [r, g, b] = pixels[y as usize * *w as usize + x as usize];
-                Color::Rgb(r, g, b)
-            };
-            for row in 0..h.div_ceil(2) {
-                let mut spans = vec![Span::raw("       ")];
-                for x in 0..*w {
-                    let top = px(x, row * 2);
-                    let mut style = Style::new().fg(top);
-                    if row * 2 + 1 < *h {
-                        style = style.bg(px(x, row * 2 + 1));
-                    }
-                    spans.push(Span::styled("▀", style));
-                }
-                out.push(Line::from(spans));
-            }
-            out
-        }
-    }
 }
 
 fn draw_canvas(frame: &mut Frame, area: Rect, app: &App) {
@@ -578,7 +418,7 @@ fn draw_game(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).block(rounded(title, t.accent)), area);
 }
 
-fn trim(s: &str, max: usize) -> String {
+pub fn trim(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -685,12 +525,21 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(peer) = &app.view {
         title.push(format!("→ {peer} ").fg(PRIVATE));
     }
+    match &app.draft {
+        Some(Draft::Reply { name, .. }) => title.push(format!("· svarer {name} ").italic()),
+        Some(Draft::Edit { .. }) => title.push("· redigerer ".italic()),
+        Some(Draft::React { .. }) => title.push("· skriv en emoji ".italic()),
+        None => {}
+    }
     let title = Line::from(title);
     let block = rounded(title, c).padding(Padding::horizontal(1));
     let inner_w = area.width.saturating_sub(4) as usize;
 
     // Vis slutten av teksten hvis den er lengre enn feltet. Passord vises som prikker.
-    let chars: Vec<char> = mask_password(&app.input).chars().collect();
+    let chars: Vec<char> = mask_password(&app.input)
+        .chars()
+        .map(|c| if c == NEWLINE { '⏎' } else { c })
+        .collect();
     let skip = chars.len().saturating_sub(inner_w.saturating_sub(1));
     let shown: String = chars[skip..].iter().collect();
     let text = if app.input.is_empty() {
@@ -717,13 +566,24 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         txt(" kommandoer  "),
         key("Enter"),
         txt(" send  "),
-        key("Tab"),
-        txt(" fullfør  "),
+        key("Ctrl+↑"),
+        txt(" velg  "),
         key("PgUp/PgDn"),
         txt(" rull  "),
         key("Esc"),
         txt(" avslutt"),
     ]);
+    // Med en valgt melding, et søk eller et utkast viser linja hva tastene gjør nå.
+    let help = app.key_help().unwrap_or(help);
+    if let Some(progress) = app.transfers.status() {
+        let progress = Line::from(format!("{progress} ").fg(t.accent).bold());
+        let width = (progress.width() as u16).min(area.width);
+        let [left, right] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(area);
+        frame.render_widget(help, left);
+        frame.render_widget(progress, right);
+        return;
+    }
     let mut status = Vec::new();
     status.push(format!("v{} ", env!("CARGO_PKG_VERSION")).fg(t.dim));
     if app.unseen > 0 {

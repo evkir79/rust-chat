@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
-use rust_chat::{Hub, LOGO, quic, tcp};
+use rust_chat::{Hub, LOGO, MAX_CONNECTIONS, MAX_PER_ADDRESS, quic, tcp};
 use tokio::net::TcpListener;
 
 /// Skriver logoen med fylte blokker i oransje og skyggen i mørkere oransje.
@@ -50,8 +51,40 @@ fn print_connect_hints(bound: SocketAddr) {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(serve());
+    // En sikkerhetskopi midt i arbeidet får ikke holde igjen: den tas på nytt neste gang.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+/// Venter på Ctrl+C, og på Unix også SIGTERM (systemd og `docker stop`).
+async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+/// Et tall fra en miljøvariabel, eller standardverdien.
+fn env_number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+async fn serve() -> anyhow::Result<()> {
     let addr = std::env::var("CHAT_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = TcpListener::bind(&addr).await?;
     let bound = listener.local_addr()?;
@@ -93,7 +126,11 @@ async fn main() -> anyhow::Result<()> {
     let mut hub = hub
         .with_accounts(std::path::Path::new(&users), std::path::Path::new(&dms))?
         .with_shared(std::path::Path::new(&shared))?
-        .with_files(files);
+        .with_files(files)
+        .with_limits(
+            env_number("CHAT_MAX_CONNECTIONS", MAX_CONNECTIONS),
+            env_number("CHAT_MAX_PER_IP", MAX_PER_ADDRESS),
+        );
     // Et navn ingen har registrert kan tas av hvem som helst, så det får ikke være admin.
     let (admins, missing): (Vec<String>, Vec<String>) =
         admins.into_iter().partition(|n| hub.account_exists(n));
@@ -122,6 +159,47 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => println!("Claude-boten er av. Start med ANTHROPIC_API_KEY satt for å slå den på."),
     }
-    tokio::try_join!(tcp::run(listener, hub.clone()), quic::run(endpoint, hub))?;
+    // Ved siden av kontoene som standard, så en testserver ikke blander seg med den ekte.
+    let backup = std::env::var("CHAT_BACKUP").unwrap_or_else(|_| {
+        let dir = std::path::Path::new(&users).with_file_name("sikkerhetskopi");
+        dir.to_string_lossy().into_owned()
+    });
+    if backup.trim() == "av" {
+        println!("Sikkerhetskopi er slått av.");
+    } else {
+        println!(
+            "Daglig sikkerhetskopi i {backup} (de {} siste beholdes).",
+            rust_chat::backup::KEEP
+        );
+        hub = hub.with_backup_dir(backup.clone().into());
+        tokio::spawn(rust_chat::backup::run(rust_chat::backup::Plan {
+            dir: backup.into(),
+            data: vec![
+                (users.into(), "brukere.json"),
+                (dms.into(), "dm.jsonl"),
+                (history.into(), "chat-historikk.jsonl"),
+                (shared.into(), "felles.json"),
+                (identity.into(), rust_chat::backup::KEY),
+            ],
+            files: files_dir.into(),
+        }));
+    }
+    let listening = async {
+        tokio::try_join!(
+            tcp::run(listener, hub.clone()),
+            quic::run(endpoint, hub.clone())
+        )
+    };
+    tokio::select! {
+        result = listening => {
+            result?;
+        }
+        result = stop_signal() => {
+            result?;
+            println!("Stopper: sier fra til klientene og skriver ferdig.");
+            hub.shutdown().await;
+            println!("Stoppet.");
+        }
+    }
     Ok(())
 }

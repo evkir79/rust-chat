@@ -15,7 +15,7 @@ use crate::screen::Viewer;
 use crate::voice::Voice;
 
 /// Så mange skjermbiter kan vente på nettet. Kort, så delingen ikke henger etter.
-const TILE_QUEUE: usize = 24;
+const TILE_QUEUE: usize = 3;
 
 /// Fra vinduet til nettverkstråden.
 enum Cmd {
@@ -186,6 +186,9 @@ async fn run(
             quic,
         } = link;
         emit(NetMsg::Connected(label));
+        let pacing = quic
+            .as_ref()
+            .map(|(_, c)| tokio::spawn(rust_chat::quic::keep_queue_short(c.clone())));
         let (lines, line_rx) = tmpsc::unbounded_channel();
         let mut writing = tokio::spawn(write_all(writer, line_rx, tiles.clone()));
         let mut line = String::new();
@@ -235,6 +238,9 @@ async fn run(
                 .is_err()
         {
             writing.abort();
+        }
+        if let Some(task) = pacing {
+            task.abort();
         }
         Link::close_quic(quic).await;
         emit(NetMsg::Disconnected(reason));

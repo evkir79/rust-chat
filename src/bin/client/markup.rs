@@ -2,11 +2,87 @@
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
+use rust_chat::protocol::NEWLINE;
+use serde_json::Value;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
 
 pub use rust_chat::commands::emojify;
+
+/// Fjerner styretegn (og dermed ANSI-koder) og tegn som snur leseretningen, så tekst
+/// fra andre aldri kan styre terminalen. Linjeskift blir til [`NEWLINE`].
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some(NEWLINE),
+            '\t' => Some(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// [`clean`] på alle tekster i en hendelse.
+pub fn clean_value(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if s.chars()
+                .any(|c| c.is_control() || ('\u{202a}'..='\u{2069}').contains(&c))
+            {
+                *s = clean(s);
+            }
+        }
+        Value::Array(list) => list.iter_mut().for_each(clean_value),
+        Value::Object(map) => map.values_mut().for_each(clean_value),
+        _ => {}
+    }
+}
+
+/// `||skjult||` blir til en skravert flate, eller bare teksten når `reveal` er satt.
+/// Markører inne i `` `kode` `` står som de er.
+pub fn spoilers(text: &str, reveal: bool) -> String {
+    if !text.contains("||") {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    let mut code = false;
+    while let Some(c) = rest.chars().next() {
+        if !code
+            && let Some(inner) = rest.strip_prefix("||")
+            && let Some(end) = inner.find("||").filter(|e| *e > 0)
+        {
+            let hidden = &inner[..end];
+            if reveal {
+                out.push_str(hidden);
+            } else {
+                out.extend(hidden.chars().map(mask));
+            }
+            rest = &inner[end + 2..];
+            continue;
+        }
+        code ^= c == '`';
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+fn mask(c: char) -> char {
+    if c == ' ' || c == NEWLINE { c } else { '▒' }
+}
+
+/// Sitatet serveren sender er avkortet, så en spoiler kan mangle slutten. Da skjules
+/// resten av det.
+pub fn quote_spoilers(text: &str) -> String {
+    let hidden = spoilers(text, false);
+    match hidden.split_once("||") {
+        Some((before, after)) => format!("{before}{}", after.chars().map(mask).collect::<String>()),
+        None => hidden,
+    }
+}
 
 /// Sjekker om teksten nevner `name` med `@name`, uten hensyn til store og små bokstaver.
 pub fn mentions(text: &str, name: &str) -> bool {
@@ -138,11 +214,15 @@ pub fn wrap(spans: Vec<Span<'static>>, width: usize, indent: usize) -> Vec<Line<
     for span in spans {
         for word in span.content.split_inclusive(' ') {
             let mut part = String::new();
+            let mut used = 0;
             for ch in word.chars() {
-                if (part.clone() + &ch.to_string()).width() > width - indent {
+                let w = ch.width().unwrap_or(0);
+                if used + w > width - indent {
                     words.push(Span::styled(std::mem::take(&mut part), span.style));
+                    used = 0;
                 }
                 part.push(ch);
+                used += w;
             }
             if !part.is_empty() {
                 words.push(Span::styled(part, span.style));
@@ -206,6 +286,21 @@ mod tests {
             text(&render("2 * 3 = 6", Style::new(), &t, None)),
             "2 * 3 = 6"
         );
+    }
+
+    #[test]
+    fn spoilers_are_hidden_until_revealed() {
+        assert_eq!(spoilers("a ||bc de|| f", false), "a ▒▒ ▒▒ f");
+        assert_eq!(spoilers("a ||bc de|| f", true), "a bc de f");
+        assert_eq!(spoilers("`x || y || z`", false), "`x || y || z`");
+        assert_eq!(spoilers("bare || her", false), "bare || her");
+        assert_eq!(quote_spoilers("hun dør ||på slutt"), "hun dør ▒▒ ▒▒▒▒▒");
+    }
+
+    #[test]
+    fn control_characters_are_removed() {
+        assert_eq!(clean("a\x1b[31mrød\x07\u{9b}2J\u{202e}b"), "a[31mrød2Jb");
+        assert_eq!(clean("en\nto\r"), "en\u{2028}to");
     }
 
     #[test]

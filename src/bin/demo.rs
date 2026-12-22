@@ -2,7 +2,8 @@
 //!
 //! Alt ligger i minnet og på denne maskinen: ingen ekte kontoer, samtaler eller
 //! tunneler er i bruk. Ola og Mia er skriptede og svarer ikke på ordentlig.
-//! Kjøres av `scripts/demo.sh`, som også åpner to app-vinduer (Even og Kari).
+//! Kjøres av `scripts/demo.sh` og `scripts/test.sh`, som også åpner app-vinduene.
+//! Argumenter: mappen for innstillinger, og porten (8090).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use rust_chat::hub::Client;
 use rust_chat::{Event, Hub, quic, tcp};
 use tokio::net::TcpListener;
 
-const ADDR: &str = "127.0.0.1:8090";
+const PORT: &str = "8090";
 
 /// Lager en bruker med profilkort. Gir klienten og innloggingsnøkkelen.
 fn person(hub: &Hub, name: &str, profile: &[&str]) -> (Client, String) {
@@ -44,19 +45,21 @@ fn last(c: &Client) -> u64 {
 }
 
 /// Innstillingene til et app-vindu som går rett inn som denne brukeren.
-fn write_config(dir: &str, token: &str) -> anyhow::Result<()> {
+fn write_config(dir: &str, addr: &str, token: &str) -> anyhow::Result<()> {
     let dir = PathBuf::from(dir).join("rust-chat");
     std::fs::create_dir_all(&dir)?;
-    let tokens = serde_json::json!({ ADDR: token });
+    let tokens = serde_json::json!({ addr: token });
     std::fs::write(dir.join("innlogging.json"), tokens.to_string())?;
-    std::fs::write(dir.join("siste-server.txt"), ADDR)?;
+    std::fs::write(dir.join("siste-server.txt"), addr)?;
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let dir = std::env::args().nth(1).unwrap_or("target/demo".into());
-    let listener = TcpListener::bind(ADDR).await?;
+    let port = std::env::args().nth(2).unwrap_or(PORT.into());
+    let addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&addr).await?;
     let endpoint = quic::server_endpoint(listener.local_addr()?)?;
     let store = PathBuf::from(&dir).join("server");
     std::fs::create_dir_all(&store)?;
@@ -138,11 +141,11 @@ async fn main() -> anyhow::Result<()> {
     mia.input("/join design");
     mia.input("Utkastet til ikonet ligger klart her");
 
-    write_config(&format!("{dir}/even"), &even_token)?;
-    write_config(&format!("{dir}/kari"), &kari_token)?;
+    write_config(&format!("{dir}/even"), &addr, &even_token)?;
+    write_config(&format!("{dir}/kari"), &addr, &kari_token)?;
     // Vinduene logger selv inn som Even og Kari.
     drop((even, kari));
-    println!("Demoserveren kjører på {ADDR}. Ctrl+C stopper den.");
+    println!("Demoserveren kjører på {addr}. Ctrl+C stopper den.");
 
     // Litt liv mens man viser fram: en skriptet melding i ny og ne.
     tokio::spawn(async move {

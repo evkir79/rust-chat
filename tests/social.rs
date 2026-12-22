@@ -294,7 +294,7 @@ async fn files_emojis_and_soundboard() {
 
     let horn = upload(&mut kari, "horn.ogg", b"lyd").await;
     kari.input(&format!("/lydtavle ny horn {horn}"));
-    assert!(said(&even.input("/lydtavle horn")).contains("talekanalen"));
+    assert!(said(&even.input("/lydtavle horn")).contains("talen"));
     kari.input("/tale");
     even.input("/tale");
     drain(&mut kari);

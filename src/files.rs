@@ -126,10 +126,20 @@ fn random_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
+/// Tegn som snur leseretningen. De kan få `fil‹snu›gpj.exe` til å se ut som et bilde.
+fn turns_text(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Gjør et filnavn trygt å vise: uten sti, kontrolltegn og ledende punktum.
+/// Kolon byttes ut, siden det peker på en skjult del av filen på Windows.
 pub fn sanitize_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !turns_text(*c))
+        .map(|c| if c == ':' { '_' } else { c })
+        .collect();
     let clean = clean.trim().trim_start_matches('.').trim();
     let short: String = clean.chars().take(MAX_NAME).collect();
     let short = short.trim();
@@ -138,6 +148,27 @@ pub fn sanitize_name(name: &str) -> String {
     } else {
         short.into()
     }
+}
+
+/// Som [`sanitize_name`], for filer som skal lagres på disk: heller ingen tegn
+/// eller navn Windows nekter.
+pub fn saved_name(name: &str) -> String {
+    let name: String = sanitize_name(name)
+        .chars()
+        .map(|c| if "<>\"|?*".contains(c) { '_' } else { c })
+        .collect();
+    let name = sanitize_name(name.trim_end_matches(['.', ' ']));
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if device { format!("_{name}") } else { name }
 }
 
 fn mb(bytes: u64) -> String {
@@ -235,6 +266,17 @@ impl Files {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Antall lagrede filer og hvor mange byte de bruker.
+    pub fn usage(&self) -> (usize, u64) {
+        let st = self.lock();
+        (st.files.len(), st.files.values().map(|i| i.size).sum())
+    }
+
+    /// Ber operativsystemet skrive fillista til disken.
+    pub(crate) fn sync(&self) {
+        let _ = self.lock().index.sync_all();
     }
 
     pub fn max_file(&self) -> u64 {
@@ -846,11 +888,18 @@ mod tests {
 
     #[test]
     fn names_are_sanitised() {
+        assert_eq!(saved_name("hva?.txt. "), "hva_.txt");
+        assert_eq!(saved_name("con.png"), "_con.png");
         assert_eq!(sanitize_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_name("C:\\Users\\x\\bilde.png"), "bilde.png");
         assert_eq!(sanitize_name(".skjult"), "skjult");
         assert_eq!(sanitize_name("a\nb\x07c.txt"), "abc.txt");
         assert_eq!(sanitize_name("..."), "fil");
+        assert_eq!(sanitize_name("bilde\u{202e}gpj.exe"), "bildegpj.exe");
+        assert_eq!(
+            sanitize_name("notat.txt:skjult.exe"),
+            "notat.txt_skjult.exe"
+        );
         assert_eq!(sanitize_name(""), "fil");
         assert_eq!(sanitize_name("a/"), "fil");
         assert_eq!(sanitize_name(&"x".repeat(500)).chars().count(), MAX_NAME);
@@ -925,13 +974,10 @@ mod tests {
     #[tokio::test]
     async fn tickets_expire_and_are_single_use() {
         let dir = tmp_dir("ticket");
-        let tuning = Tuning {
-            ticket_ttl: Duration::from_millis(50),
-            ..Tuning::default()
-        };
-        let files = Files::open_with(&dir, Limits::default(), tuning).unwrap();
+        let files = Files::open(&dir, Limits::default()).unwrap();
         let t = files.reserve("a", "x", 3).unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Billetten gjøres gammel i stedet for å vente på klokka.
+        files.lock().slots.get_mut(&t).unwrap().created -= Duration::from_secs(61);
         assert!(files.claim(&t).is_err());
         // Utløpt billett frigjør plassen.
         let t2 = files.reserve("a", "x", 3).unwrap();

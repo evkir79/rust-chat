@@ -7,11 +7,13 @@
 //! - **Tabulator** (`/tui`): protokollen til eldre klienter (v0.1–v0.2):
 //!   `ME`, `MSG`, `SYS` og `USERS`.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::hub::MediaListener;
+use crate::hub::RESTARTING;
 use crate::protocol::{Event, NEWLINE, Profile, Ttt, now};
 use crate::{Hub, color_rgb};
 
@@ -32,16 +34,25 @@ const MAX_BATCH: usize = 256;
 const RATE_LIMIT: usize = 15;
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 
+/// Grense for dem appene sender av seg selv (blyant, skriver-indikator).
+const FREE_LIMIT: usize = 600;
+/// Tar det så lenge å skrive til en klient, leser den ikke, og kobles fra.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ved avslutning venter vi så lenge på skriving, og så på at klienten lukker.
+const GOODBYE: Duration = Duration::from_secs(1);
+
 /// Teller linjer i et fast vindu.
 struct Limiter {
+    max: usize,
     window_start: Instant,
     count: usize,
     warned: bool,
 }
 
 impl Limiter {
-    fn new() -> Self {
+    fn new(max: usize) -> Self {
         Self {
+            max,
             window_start: Instant::now(),
             count: 0,
             warned: false,
@@ -56,7 +67,7 @@ impl Limiter {
             self.warned = false;
         }
         self.count += 1;
-        self.count <= RATE_LIMIT
+        self.count <= self.max
     }
 }
 
@@ -73,6 +84,59 @@ async fn next_media(media: &mut Option<MediaListener>) -> Option<Event> {
     match media {
         Some(listener) => listener.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Skjermbiter som venter på å bli sendt til én seer.
+///
+/// Det som kommer mens vi skriver samles i `next`, der en ny bit på samme sted
+/// erstatter den gamle. `now` sendes ferdig før neste runde begynner. Slik får
+/// en treg seer alltid noe ferskt, hver del av skjermen får sin tur, rekkefølgen
+/// beholdes (ingen gammel bit havner over en ny), og køen vokser aldri forbi to
+/// ganger antall ruter på skjermen.
+#[derive(Default)]
+struct Tiles {
+    size: (u16, u16),
+    now: VecDeque<Event>,
+    next: VecDeque<Event>,
+}
+
+impl Tiles {
+    fn is_empty(&self) -> bool {
+        self.now.is_empty() && self.next.is_empty()
+    }
+
+    fn push(&mut self, event: Event) {
+        let Event::Screen { w, h, x, y, .. } = event else {
+            return;
+        };
+        // Ny størrelse: seeren tømmer bildet, så gamle biter er verdiløse.
+        if self.size != (w, h) {
+            *self = Self {
+                size: (w, h),
+                ..Self::default()
+            };
+        }
+        let at = (x, y);
+        self.next
+            .retain(|e| !matches!(e, Event::Screen { x, y, .. } if (*x, *y) == at));
+        self.next.push_back(event);
+    }
+
+    /// Henter inn alt som har kommet mens vi skrev.
+    fn fill(&mut self, from: &mut Option<MediaListener>) {
+        if let Some(listener) = from {
+            while let Some(event) = listener.try_recv() {
+                self.push(event);
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<Event> {
+        if self.now.is_empty() {
+            std::mem::swap(&mut self.now, &mut self.next);
+        }
+        self.now.pop_front()
     }
 }
 
@@ -99,12 +163,15 @@ where
     let mut mode = Mode::Plain;
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
-    let mut limiter = Limiter::new();
+    let mut limiter = Limiter::new(RATE_LIMIT);
+    let mut free = Limiter::new(FREE_LIMIT);
+    let mut closing = hub.closing();
     // Lyd fra talekanalen, bare mens klienten er med i den.
     let mut voice: Option<MediaListener> = None;
     // Skjermen klienten ser på, og hvem den tilhører.
     let mut screen: Option<MediaListener> = None;
     let mut watching: Option<u64> = None;
+    let mut tiles = Tiles::default();
 
     let welcome = format!(
         "Velkommen! Du er {} i #{}. Skriv /hjelp for kommandoer.",
@@ -114,7 +181,10 @@ where
     write(&mut writer, [welcome]).await?;
 
     loop {
+        // Rekkefølgen er en prioritering: skjermen kommer alltid sist, så tale
+        // og chat slipper fram mellom bitene også på en treg linje.
         let out: Vec<String> = tokio::select! {
+            biased;
             read = read_line(&mut reader, &mut buf) => {
                 let Some(text) = read? else { return Ok(()) }; // klienten lukket
                 let text = text.trim();
@@ -142,6 +212,8 @@ where
                             .flat_map(|e| format(mode, e))
                             .collect()
                     }
+                    // Over grensen for disse kastes de stille.
+                    _ if is_free(text) && !free.allow() => Vec::new(),
                     _ if !is_free(text) && !limiter.allow() => {
                         if limiter.warned {
                             Vec::new()
@@ -160,14 +232,11 @@ where
                             events.push(Event::Me { profile: client.profile(), room: client.room() });
                         }
                         // Ble med i, forlot eller byttet rom: lytt på riktig talekanal.
-                        match (client.in_voice(), &voice) {
-                            (true, None) => voice = client.voice_listener(),
-                            (false, Some(_)) => voice = None,
-                            _ => {}
-                        }
+                        client.sync_voice(&mut voice);
                         let now_watching = client.watching();
                         if now_watching != watching {
                             screen = now_watching.map(|id| client.screen_listener(id));
+                            tiles = Tiles::default();
                             watching = now_watching;
                         }
                         events.iter().flat_map(|e| format(mode, e)).collect()
@@ -176,16 +245,10 @@ where
             }
             audio = next_media(&mut voice) => match audio {
                 Some(event) if mode == Mode::Json => format(mode, &event),
-                _ => Vec::new(),
-            },
-            tile = next_media(&mut screen) => match tile {
-                // Delingen kan ha stoppet siden sist, uten at klienten sa noe.
-                Some(event) if mode == Mode::Json && client.watching() == watching => {
-                    format(mode, &event)
-                }
-                _ => {
-                    screen = None;
-                    watching = None;
+                Some(_) => Vec::new(),
+                // Serveren tok oss ut av kanalen.
+                None => {
+                    voice = None;
                     Vec::new()
                 }
             },
@@ -211,9 +274,74 @@ where
                 }
                 out
             }
+            _ = async { let _ = closing.wait_for(|c| *c).await; } => {
+                return goodbye(mode, &mut client, &mut reader, &mut writer).await;
+            }
+            // En bit om gangen; skrivingen venter til linjen har plass.
+            _ = std::future::ready(()), if !tiles.is_empty() => {
+                tiles.fill(&mut screen);
+                // Delingen kan ha stoppet siden sist, uten at klienten sa noe.
+                if client.watching() != watching {
+                    screen = None;
+                    watching = None;
+                    tiles = Tiles::default();
+                }
+                match tiles.pop() {
+                    Some(event) if mode == Mode::Json => format(mode, &event),
+                    _ => Vec::new(),
+                }
+            }
+            tile = next_media(&mut screen) => {
+                if let Some(event) = tile {
+                    tiles.push(event);
+                    tiles.fill(&mut screen);
+                }
+                Vec::new()
+            }
         };
-        write(&mut writer, out).await?;
+        if out.is_empty() {
+            continue;
+        }
+        tokio::time::timeout(WRITE_TIMEOUT, write(&mut writer, out))
+            .await
+            .map_err(|_| anyhow::anyhow!("klienten leser ikke"))??;
     }
+}
+
+/// Serveren stoppes: send det som venter, si fra, og lukk pent.
+async fn goodbye<R, W>(
+    mode: Mode,
+    client: &mut crate::Client,
+    reader: &mut R,
+    writer: &mut W,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut out: Vec<String> = std::iter::from_fn(|| client.try_recv())
+        .take(MAX_BATCH)
+        .filter(|(own, event)| !skip_own(mode, *own, event))
+        .flat_map(|(_, event)| format(mode, &event))
+        .collect();
+    let restarting = Event::System {
+        text: RESTARTING.into(),
+        ts: now(),
+    };
+    out.extend(format(mode, &restarting));
+    let _ = tokio::time::timeout(GOODBYE, async {
+        write(writer, out).await?;
+        writer.shutdown().await?;
+        anyhow::Ok(())
+    })
+    .await;
+    // Lukker vi med ulest data liggende, kan beskjeden gå tapt. Les til klienten lukker.
+    let mut sink = [0u8; 1024];
+    let _ = tokio::time::timeout(GOODBYE, async {
+        while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+    })
+    .await;
+    Ok(())
 }
 
 /// Leser én linje, men aldri mer enn [`MAX_LINE`] byte. Ugyldig UTF-8 erstattes.
@@ -321,6 +449,11 @@ fn plain(event: &Event) -> Vec<String> {
         Event::Blocked { names } if !names.is_empty() => {
             vec![format!("{DIM}* Blokkert: {}{RESET}", names.join(", "))]
         }
+        Event::RoomDetails(d) => d
+            .lines()
+            .into_iter()
+            .map(|l| format!("{DIM}* {l}{RESET}"))
+            .collect(),
         Event::Found { title, events } => {
             let mut out = vec![format!("{DIM}── {title}: {} treff ──{RESET}", events.len())];
             out.extend(events.iter().flat_map(plain));
@@ -439,6 +572,7 @@ fn legacy(event: &Event) -> Vec<String> {
         }
         Event::History { events } => events.iter().flat_map(legacy).collect(),
         Event::LoggedIn { name, .. } => vec![format!("SYS\tDu er logget inn som {name}.")],
+        Event::RoomDetails(d) => d.lines().into_iter().map(|l| format!("SYS\t{l}")).collect(),
         Event::Dms { with, events } => std::iter::once(format!("SYS\t── samtale med {with} ──"))
             .chain(events.iter().flat_map(legacy))
             .collect(),
@@ -534,4 +668,35 @@ fn strip_ansi(text: &str) -> String {
 fn paint(p: &Profile) -> String {
     let [r, g, b] = color_rgb(&p.color).unwrap_or([255, 255, 255]);
     format!("\x1b[1;38;2;{r};{g};{b}m{}\x1b[0m", p.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_viewers_get_the_latest_tile_without_starving_any() {
+        let tile = |x, data: &str| Event::Screen {
+            from: "kari".into(),
+            w: 640,
+            h: 64,
+            x,
+            y: 0,
+            data: data.into(),
+        };
+        let data = |t: &mut Tiles| match t.pop() {
+            Some(Event::Screen { data, .. }) => data,
+            _ => String::new(),
+        };
+        let mut t = Tiles::default();
+        t.push(tile(0, "a"));
+        t.push(tile(64, "b"));
+        t.push(tile(0, "c"));
+        assert_eq!(data(&mut t), "b");
+        // Nye biter venter til runden er ferdig, så ingen rute sultes ut.
+        t.push(tile(64, "d"));
+        assert_eq!(data(&mut t), "c");
+        assert_eq!(data(&mut t), "d");
+        assert!(t.is_empty());
+    }
 }

@@ -43,8 +43,9 @@ impl Client {
         self.hub.lock().is_admin(me)
     }
 
-    /// Kan slette andres meldinger og ta folk ut av rommet: eieren og administratorer.
-    pub(super) fn moderates(&self, st: &State) -> bool {
+    /// Kan styre rommet (emne, privat, medlemmer, moderatorer, sletting):
+    /// eieren og administratorer.
+    pub(super) fn owns(&self, st: &State) -> bool {
         let Some(me) = &self.account else {
             return false;
         };
@@ -54,6 +55,18 @@ impl Client {
                 .rooms
                 .get(&self.room)
                 .is_some_and(|r| r.owner == *me)
+    }
+
+    /// Kan slette andres meldinger, dempe og ta folk ut av rommet: de som eier
+    /// det, og moderatorene de har valgt.
+    pub(super) fn moderates(&self, st: &State) -> bool {
+        self.owns(st)
+            || self.account.as_ref().is_some_and(|me| {
+                st.shared
+                    .rooms
+                    .get(&self.room)
+                    .is_some_and(|r| r.moderators.contains(me))
+            })
     }
 
     /// Rommet får en eier når en innlogget bruker lager det. Kalles før man går inn.
@@ -83,7 +96,7 @@ impl Client {
         let room = self.room.clone();
         let done = {
             let mut st = self.hub.lock();
-            if !self.moderates(&st) || !st.shared.rooms.contains_key(&room) {
+            if !self.owns(&st) || !st.shared.rooms.contains_key(&room) {
                 return reply("Bare den som laget rommet kan gjøre dette.");
             }
             let r = edit(&mut st, &room);
@@ -100,6 +113,9 @@ impl Client {
     }
 
     pub(super) fn set_topic(&mut self, arg: &str) -> Vec<Event> {
+        if let Some(why) = self.silenced_here() {
+            return reply(why);
+        }
         let topic: String = arg.chars().take(MAX_TOPIC).collect();
         self.edit_room(|st, room| {
             st.shared.rooms.entry(room.into()).or_default().topic = topic;
@@ -109,44 +125,61 @@ impl Client {
 
     /// Slår «bare for inviterte» av og på. De som er i rommet og har konto, får bli.
     pub(super) fn toggle_private(&mut self) -> Vec<Event> {
-        let mut out_ids = Vec::new();
+        let mut gone = Vec::new();
+        let mut dropped = Vec::new();
+        let hub = self.hub.clone();
         let events = self.edit_room(|st, room| {
-            let here: Vec<(u64, Option<String>)> = st
+            // De som står i rommet, og de som snakker der fra et annet rom.
+            let here: Vec<(u64, Option<String>, bool)> = st
                 .users
                 .iter()
-                .filter(|(_, u)| u.room == room)
-                .map(|(id, u)| (*id, u.account.clone()))
+                .filter(|(_, u)| u.room == room || u.talks_in(room))
+                .map(|(id, u)| (*id, u.account.clone(), u.room == room))
                 .collect();
             let r = st.shared.rooms.entry(room.into()).or_default();
             r.private = !r.private;
             if !r.private {
                 return Ok("Rommet er åpent for alle igjen.".into());
             }
-            for (id, account) in here {
+            let mut guests = Vec::new();
+            for (id, account, standing) in here {
                 match account {
                     Some(a) => {
+                        r.removed.remove(&a);
                         r.members.insert(a);
                     }
-                    None => out_ids.push(id),
+                    None => guests.push((id, standing)),
+                }
+            }
+            for (id, standing) in guests {
+                if standing {
+                    gone.extend(hub.evict(st, &Target::User(id), "Rommet ble privat.", true));
+                } else {
+                    dropped.push((id, st.end_voice(id)));
                 }
             }
             Ok("Rommet er nå privat. Slipp inn flere med /inviter <navn>.".into())
         });
-        for id in out_ids {
-            self.remove_session(Target::User(id), "Rommet ble privat.", true);
+        self.hub.after_evict(gone);
+        let room = self.room.clone();
+        for (id, ended) in dropped {
+            self.dropped_from_voice(id, ended, &format!("#{room} ble privat."));
         }
         events
     }
 
     fn remove_session(&self, target: Target, reason: &str, again: bool) {
-        self.hub.send(
-            SERVER_ID,
-            target,
-            Event::Kicked {
-                reason: reason.into(),
-                again,
-            },
-        );
+        let gone = self.hub.evict(&mut self.hub.lock(), &target, reason, again);
+        self.hub.after_evict(gone);
+    }
+
+    /// Sier fra til en som er tatt ut av talen fra et annet rom, og til de
+    /// andre. Selve plassen er alt tatt (se [`State::end_voice`]).
+    pub(super) fn dropped_from_voice(&self, id: u64, ended: Option<(String, bool)>, why: &str) {
+        let Some((room, stays)) = ended else { return };
+        self.hub.voice_ended(id, &room, stays);
+        let text = format!("Du er ute av talen: {why}");
+        self.hub.send(SERVER_ID, Target::User(id), system(text));
     }
 
     pub(super) fn invite(&mut self, name: &str) -> Vec<Event> {
@@ -162,6 +195,7 @@ impl Client {
                 return Err(format!("{name} har ingen konto."));
             };
             let r = st.shared.rooms.entry(room.into()).or_default();
+            r.removed.remove(&name);
             r.members.insert(name);
             ok = true;
             Ok(format!("{real} er invitert til #{room}."))
@@ -184,62 +218,115 @@ impl Client {
         let name = name.trim_start_matches('@').to_lowercase();
         let room = self.room.clone();
         let mut sessions = Vec::new();
+        let mut talking = Vec::new();
+        let mut gone = Vec::new();
+        let mut dropped = Vec::new();
         {
             let mut st = self.hub.lock();
             if !self.moderates(&st) {
-                return reply("Bare den som laget rommet kan gjøre dette.");
+                return reply("Bare eieren og moderatorene kan gjøre dette.");
             }
-            if st.is_admin(&name) || self.account.as_deref() == Some(name.as_str()) {
+            if self.protected(&st, &name) {
                 return reply("Du kan ikke fjerne denne brukeren.");
             }
-            let mut member = false;
-            if let Some(r) = st.shared.rooms.get_mut(&room) {
-                member = r.members.remove(&name);
-            }
-            st.shared.save();
             sessions.extend(
                 st.users
                     .iter()
                     .filter(|(_, u)| u.room == room && u.profile.name.to_lowercase() == name)
                     .map(|(id, _)| *id),
             );
-            if sessions.is_empty() && !member {
+            talking.extend(
+                st.users
+                    .iter()
+                    .filter(|(_, u)| {
+                        u.room != room
+                            && u.talks_in(&room)
+                            && (u.profile.name.to_lowercase() == name
+                                || u.account.as_deref() == Some(name.as_str()))
+                    })
+                    .map(|(id, _)| *id),
+            );
+            let account = st.accounts.exists(&name);
+            let meta = st.shared.rooms.get_mut(&room);
+            let member = meta
+                .as_ref()
+                .is_some_and(|r| r.members.contains(&name) || r.moderators.contains(&name));
+            if sessions.is_empty() && talking.is_empty() && !member {
                 return reply(format!("{name} er ikke i dette rommet."));
             }
+            if let Some(r) = meta {
+                r.members.remove(&name);
+                r.moderators.remove(&name);
+                if account {
+                    r.removed.insert(name.clone());
+                }
+            }
+            st.shared.save();
+            let why = format!("Du ble tatt ut av #{room}.");
+            for id in sessions {
+                gone.extend(self.hub.evict(&mut st, &Target::User(id), &why, true));
+            }
+            for id in talking {
+                dropped.push((id, st.end_voice(id)));
+            }
         }
-        for id in sessions {
-            self.remove_session(
-                Target::User(id),
-                &format!("Du ble tatt ut av #{room}."),
-                true,
-            );
+        self.hub.after_evict(gone);
+        for (id, ended) in dropped {
+            self.dropped_from_voice(id, ended, &format!("Du ble tatt ut av #{room}."));
         }
+        self.hub.announce_room(&room);
         reply(format!("{name} er fjernet fra #{room}."))
     }
 
     pub(super) fn delete_room(&mut self) -> Vec<Event> {
         let room = self.room.clone();
-        let mut others = Vec::new();
+        let mut gone = Vec::new();
+        let mut dropped = Vec::new();
+        let mut quiet = Vec::new();
         {
             let mut st = self.hub.lock();
-            if !self.moderates(&st) || !st.shared.rooms.contains_key(&room) {
+            if !self.owns(&st) || !st.shared.rooms.contains_key(&room) {
                 return reply("Bare den som laget rommet kan slette det.");
             }
-            others.extend(
-                st.users
-                    .iter()
-                    .filter(|(id, u)| u.room == room && **id != self.id)
-                    .map(|(id, _)| *id),
-            );
+            let others: Vec<u64> = st
+                .users
+                .iter()
+                .filter(|(id, u)| u.room == room && **id != self.id)
+                .map(|(id, _)| *id)
+                .collect();
             st.shared.rooms.remove(&room);
             st.shared.save();
             st.rooms.remove(&room);
             if let Some(store) = &self.hub.store {
                 store.append(&room, &Event::Deleted { id: 0 });
             }
+            let why = format!("#{room} ble slettet.");
+            for id in others {
+                gone.extend(self.hub.evict(&mut st, &Target::User(id), &why, true));
+            }
+            // Plassene som er igjen i talekanalen, også din egen.
+            let talking: Vec<(u64, bool)> = st
+                .users
+                .iter()
+                .filter(|(_, u)| u.talks_in(&room))
+                .map(|(id, u)| (*id, u.room != room && *id != self.id))
+                .collect();
+            for (id, elsewhere) in talking {
+                if elsewhere {
+                    dropped.push((id, st.end_voice(id)));
+                } else {
+                    quiet.push((id, st.end_voice(id)));
+                }
+            }
         }
-        for id in others {
-            self.remove_session(Target::User(id), &format!("#{room} ble slettet."), true);
+        self.hub.after_evict(gone);
+        for (id, ended) in dropped {
+            self.dropped_from_voice(id, ended, &format!("#{room} ble slettet."));
+        }
+        for (id, ended) in quiet {
+            if let Some((old, stays)) = ended {
+                self.hub.voice_ended(id, &old, stays);
+            }
         }
         let mut out = self.join_room(LOBBY);
         out.push(system(format!("#{room} er slettet.")));
@@ -288,6 +375,7 @@ impl Client {
                     .lock()
                     .accounts
                     .edit(&name, |a| a.muted_until = until);
+                self.apply_mute(&name, None);
                 reply(format!("{name} kan ikke skrive på {min} min."))
             }
             _ => {
@@ -493,16 +581,21 @@ impl Client {
 
     /// Spiller en lyd fra lydtavla for alle i talekanalen.
     pub(super) fn play_sound(&mut self, name: &str) -> Vec<Event> {
-        if !self.in_voice {
-            return reply("Bli med i talekanalen først (/tale).");
-        }
+        let Some(room) = self.seat().map(|s| s.room.clone()) else {
+            return reply("Bli med i talen først (/tale).");
+        };
         if self
             .last_sound
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
             return Vec::new();
         }
-        if let Some(why) = self.silenced() {
+        // Lyden går til samtalen, som kan være i et annet rom enn du står i.
+        let muted = self
+            .hub
+            .lock()
+            .mute_reason(self.last_account.as_deref(), &room);
+        if let Some(why) = muted {
             return reply(why);
         }
         let Some(a) = self.hub.lock().shared.asset("lyd", name).cloned() else {
@@ -511,7 +604,7 @@ impl Client {
         self.last_sound = Some(Instant::now());
         self.hub.send(
             SERVER_ID,
-            Target::Voice(self.room.clone()),
+            Target::Voice(room),
             Event::Board {
                 from: self.profile().name,
                 name: a.name,
@@ -575,5 +668,69 @@ impl Hub {
 
     fn announce_assets(&self) {
         self.send(SERVER_ID, Target::Everyone, self.assets_event());
+    }
+}
+
+/// Det som må sies videre etter at en økt er kastet ut, når låsen er sluppet.
+pub(super) struct Evicted {
+    voice: Option<String>,
+    screen: Option<String>,
+}
+
+impl Hub {
+    /// Kaster ut øktene `target` peker på. Kalles med låsen holdt av den som
+    /// endret tilgangen, så ingenting som sies etterpå rekker fram foran beskjeden.
+    pub(super) fn evict(
+        &self,
+        st: &mut State,
+        target: &Target,
+        reason: &str,
+        again: bool,
+    ) -> Vec<Evicted> {
+        let kicked = Event::Kicked {
+            reason: reason.into(),
+            again,
+        };
+        let hit: Vec<u64> = st
+            .users
+            .iter()
+            .filter(|(id, user)| match target {
+                Target::User(t) => t == *id,
+                Target::Account(a) => user.account.as_ref() == Some(a),
+                _ => false,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut gone = Vec::new();
+        for id in hit {
+            let Some(user) = st.users.get_mut(&id) else {
+                continue;
+            };
+            user.kicked = Some(kicked.clone());
+            let room = user.room.clone();
+            // Ut av talen og skjermdelingen straks, ikke først når økta har lukket.
+            let voice = st.end_voice(id).map(|(room, stays)| {
+                if stays {
+                    let event = Event::VoiceEnded { room: room.clone() };
+                    self.send(SERVER_ID, Target::User(id), event);
+                }
+                room
+            });
+            let screen = st.stop_screen(id).then_some(room);
+            gone.push(Evicted { voice, screen });
+        }
+        self.send(SERVER_ID, target.clone(), kicked);
+        gone
+    }
+
+    pub(super) fn after_evict(&self, gone: Vec<Evicted>) {
+        for e in gone {
+            if let Some(room) = e.voice {
+                self.announce_voice(&room);
+            }
+            if let Some(room) = e.screen {
+                self.announce_screens(&room);
+            }
+        }
     }
 }

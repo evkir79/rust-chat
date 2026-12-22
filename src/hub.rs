@@ -6,14 +6,22 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
 mod community;
+#[cfg(test)]
+mod invariants;
 mod messages;
+mod receipts;
+mod rooms;
+mod server;
+mod unread;
+
+pub(crate) use server::RESTARTING;
 
 use community::valid_asset_name;
 
@@ -34,7 +42,7 @@ const CHANNEL_CAPACITY: usize = 1024;
 /// Lyd går i en egen kanal: henger en klient etter, mister den bare lyd, aldri chat.
 const VOICE_CAPACITY: usize = 256;
 /// Skjermbilder har også sin egen kanal. Liten, for bitene er store.
-const SCREEN_CAPACITY: usize = 128;
+const SCREEN_CAPACITY: usize = 384;
 /// Så mange lydbiter (à 20 ms) en klient kan sende per sekund. 50 er sanntid.
 const MAX_VOICE_FRAMES_PER_SEC: u32 = 75;
 /// Avsender-id for hendelser fra serveren selv. Klient-id-er starter på 1.
@@ -43,8 +51,15 @@ pub(crate) const SERVER_ID: u64 = 0;
 const HISTORY_LEN: usize = 2000;
 pub const MAX_TEXT_LEN: usize = 4000;
 pub const LOBBY: &str = "lobby";
+/// Så mange rom kan finnes samtidig; hvert har historikk og tegnebrett i minnet.
+const MAX_ROOMS: usize = 2000;
+/// Så mange kontoer kan lages per tilkobling, og i alt per time.
+const MAX_REGISTRATIONS_EACH: u32 = 3;
+const MAX_REGISTRATIONS_PER_HOUR: usize = 100;
+/// Så mange ganger kan en økt bytte nøkkel; hvert bytte skriver kontofilen.
+const MAX_KEY_CHANGES: u32 = 10;
 
-const HELP: [&str; 17] = [
+const HELP: [&str; 18] = [
     "Kommandoer:",
     "  Chat    /msg <navn> <tekst> · /me <handling> · @claude <spørsmål>",
     "  Rom     /join <rom> · /rom · /liste · /tale [av] · /skjerm [av] (i appen)",
@@ -56,7 +71,8 @@ const HELP: [&str; 17] = [
     "          /bio <tekst> · /avatar <emoji> · /banner <design> · /aksent <#hex>",
     "          /effekt · /ramme · /navnestil <stil> · /aksent2 <#hex>",
     "  Trygt   /blokker <navn> · /opphevblokk <navn>",
-    "  Admin   /kast · /utesteng · /opphev <navn> · /stum <navn> <minutter>",
+    "  Styre   /rominfo · /moderator <navn> [av] · /romstum <navn> <min> · /invitasjon [ny] · /kode <kode>",
+    "  Admin   /kast · /utesteng · /opphev <navn> · /stum <navn> <minutter> · /serverinfo",
     "  Moro    /roll [2d6] · /flip · /8ball <spørsmål> · /ttt <navn>",
     "          /ttt <1-9> · /ttt slutt · /tøm",
     "  Annet   /hjelp",
@@ -73,6 +89,9 @@ enum Target {
     Account(String),
     /// De som er med i talekanalen i rommet.
     Voice(String),
+    /// De som skal vite hvem som snakker i rommet: de som står der, og de som
+    /// er med i talekanalen derfra uten å stå der.
+    VoiceState(String),
     /// De som ser på skjermen til denne klienten.
     Screen(u64),
 }
@@ -82,6 +101,8 @@ struct Envelope {
     from_id: u64,
     target: Target,
     event: Event,
+    /// Satt på meldinger i rom: det de i andre rom får vite (se [`unread`]).
+    notice: Option<Arc<unread::Notice>>,
 }
 
 struct User {
@@ -91,12 +112,44 @@ struct User {
     key: Option<String>,
     /// Kontoen økten er logget inn på (navn med små bokstaver).
     account: Option<String>,
-    /// Med i talekanalen i rommet sitt.
-    voice: bool,
+    /// Talekanalen klienten er med i.
+    voice: Option<Seat>,
+    /// Klienten har bedt om å bli i talen ved rombytte (`/talefast`).
+    stays: bool,
     /// Deler skjermen sin i rommet.
     sharing: bool,
     /// Ser på skjermen til denne klienten.
     watching: Option<u64>,
+    /// Kastet ut. Står her også, så beskjeden ikke kan drukne hos en som henger etter.
+    kicked: Option<Event>,
+}
+
+/// Plassen i en talekanal. `live` deles med lytteren og klienten, så lyden
+/// stopper i samme øyeblikk som serveren tar noen ut.
+#[derive(Clone)]
+struct Seat {
+    room: String,
+    live: Arc<AtomicBool>,
+}
+
+impl Seat {
+    fn new(room: &str) -> Self {
+        Self {
+            room: room.into(),
+            live: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.live.load(Ordering::Relaxed)
+    }
+}
+
+impl User {
+    /// Er med i talekanalen i `room`.
+    fn talks_in(&self, room: &str) -> bool {
+        self.voice.as_ref().is_some_and(|s| s.room == room)
+    }
 }
 
 struct Room {
@@ -128,9 +181,15 @@ struct State {
     /// Gjelder på tvers av tilkoblinger, så man ikke kan gjette videre ved å
     /// koble til på nytt.
     failed: HashMap<String, (u32, Instant)>,
+    /// Når de siste kontoene ble laget.
+    registrations: VecDeque<Instant>,
     shared: Shared,
+    /// Feil invitasjonskoder per konto, som `failed`.
+    code_failures: HashMap<String, (u32, Instant)>,
     /// Kontoer som kan moderere hele serveren (små bokstaver).
     admins: HashSet<String>,
+    /// Id-ene på de siste meldingene hver konto har sendt med kvittering.
+    received: HashMap<String, VecDeque<u64>>,
 }
 
 /// Så mange feil passord tåles per konto før hvert forsøk må vente.
@@ -157,6 +216,22 @@ impl State {
         self.failed.retain(|_, (_, t)| t.elapsed() < FORGET_FAILED);
         let f = self.failed.entry(account).or_insert((0, Instant::now()));
         *f = (f.0 + 1, Instant::now());
+    }
+
+    /// Fjerner et rom ingen eier og ingen er i, hvis det ikke er noe å ta vare på.
+    fn sweep_room(&mut self, name: &str) {
+        let empty = name != LOBBY
+            && !self.shared.rooms.contains_key(name)
+            && !self
+                .users
+                .values()
+                .any(|u| u.room == name || u.talks_in(name))
+            && self.rooms.get(name).is_some_and(|r| {
+                r.history.is_empty() && r.game.is_none() && r.canvas.iter().all(|c| *c == 0)
+            });
+        if empty {
+            self.rooms.remove(name);
+        }
     }
 
     fn users_in(&self, room: &str) -> Vec<Profile> {
@@ -197,6 +272,11 @@ impl State {
                 info.topic = m.topic.clone();
                 info.owner = self.accounts.display(&m.owner);
                 info.private = m.private;
+                info.moderators = m
+                    .moderators
+                    .iter()
+                    .map(|a| self.accounts.display(a))
+                    .collect();
                 if m.private {
                     info.members = m.members.clone();
                     info.members.insert(m.owner.clone());
@@ -220,7 +300,7 @@ impl State {
     fn voice_in(&self, room: &str) -> Vec<Profile> {
         self.users
             .values()
-            .filter(|u| u.voice && u.room == room)
+            .filter(|u| u.talks_in(room))
             .map(|u| u.profile.clone())
             .collect()
     }
@@ -240,6 +320,17 @@ impl State {
                     .count(),
             })
             .collect()
+    }
+
+    /// Tar klienten ut av talekanalen. Gir rommet, og om klienten har bedt om
+    /// beskjed (se [`Hub::voice_ended`]).
+    fn end_voice(&mut self, id: u64) -> Option<(String, bool)> {
+        let me = self.users.get_mut(&id)?;
+        let seat = me.voice.take()?;
+        let stays = me.stays;
+        seat.live.store(false, Ordering::Relaxed);
+        self.sweep_room(&seat.room);
+        Some((seat.room, stays))
     }
 
     /// Klienten slutter å dele og å se på. Sann hvis noe endret seg.
@@ -340,6 +431,10 @@ pub struct Hub {
     bot: Option<Arc<Bot>>,
     last_message: Arc<AtomicU64>,
     files: Option<Files>,
+    gate: crate::limits::Gate,
+    closing: tokio::sync::watch::Sender<bool>,
+    started: Instant,
+    backup_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Hub {
@@ -366,6 +461,10 @@ impl Hub {
             bot: None,
             last_message: Arc::new(AtomicU64::new(0)),
             files: None,
+            gate: Default::default(),
+            closing: tokio::sync::watch::Sender::new(false),
+            started: Instant::now(),
+            backup_dir: None,
         }
     }
 
@@ -477,8 +576,9 @@ impl Hub {
                             ..Default::default()
                         },
                     };
-                    hub.record(&room, &event);
-                    hub.to_room(SERVER_ID, &room, event);
+                    if hub.record(&room, &event) {
+                        hub.post(SERVER_ID, &room, event);
+                    }
                 }
                 Err(e) => {
                     eprintln!("[!] claude: {e:#}");
@@ -508,6 +608,7 @@ impl Hub {
             from_id,
             target,
             event,
+            notice: None,
         });
     }
 
@@ -515,43 +616,76 @@ impl Hub {
         self.send(from_id, Target::Room(room.into()), event);
     }
 
-    /// Lagrer en hendelse i rommets historikk (og på disk).
-    fn record(&self, room: &str, event: &Event) {
+    /// Lagrer en hendelse i rommets historikk (og på disk). Usant hvis rommet
+    /// er slettet: en melding som kommer for sent (fra en som ikke har fått
+    /// med seg det, eller fra boten) skal ikke gjenopplive det som et åpent rom.
+    #[must_use]
+    fn record(&self, room: &str, event: &Event) -> bool {
         // Skrives til disk under låsen, så en rask endring aldri havner foran meldingen.
         let mut st = self.lock();
-        let history = &mut st.rooms.entry(room.into()).or_default().history;
+        let Some(found) = st.rooms.get_mut(room) else {
+            return false;
+        };
+        let history = &mut found.history;
         history.push_back(event.clone());
         trim(history, HISTORY_LEN);
         if let Some(store) = &self.store {
             store.append(room, event);
         }
+        true
     }
+
+    // Listene sendes mens låsen holdes. Ellers kan to tråder sende dem i feil
+    // rekkefølge, så klientene blir sittende med en gammel liste. Sendingen
+    // venter aldri på noen, og tar ikke låsen.
 
     /// Sender brukerlista til rommet og romlista til alle.
     fn announce_room(&self, room: &str) {
-        let (users, rooms) = {
-            let st = self.lock();
-            (st.users_in(room), st.rooms_info())
-        };
+        let st = self.lock();
+        let users = st.users_in(room);
+        let rooms = st.rooms_info();
         self.to_room(SERVER_ID, room, Event::Users { users });
         self.send(SERVER_ID, Target::Everyone, Event::Rooms { rooms });
     }
 
     /// Sender lista over hvem som er i talekanalen til rommet.
     fn announce_voice(&self, room: &str) {
-        let members = self.lock().voice_in(room);
-        self.to_room(SERVER_ID, room, Event::Voice { members });
+        let st = self.lock();
+        let event = Event::Voice {
+            room: room.into(),
+            members: st.voice_in(room),
+        };
+        self.send(SERVER_ID, Target::VoiceState(room.into()), event);
+    }
+
+    /// Etter [`State::end_voice`]: si fra til den det gjelder og til de andre.
+    fn voice_ended(&self, id: u64, room: &str, stays: bool) {
+        if stays {
+            let event = Event::VoiceEnded { room: room.into() };
+            self.send(SERVER_ID, Target::User(id), event);
+        }
+        self.announce_voice(room);
+    }
+
+    /// Tar en klient ut av talekanalen, hvis den er med i en.
+    fn end_voice(&self, id: u64) {
+        let ended = self.lock().end_voice(id);
+        if let Some((room, stays)) = ended {
+            self.voice_ended(id, &room, stays);
+        }
     }
 
     /// Sender lista over hvem som deler skjerm til rommet.
     fn announce_screens(&self, room: &str) {
-        let sharers = self.lock().sharers_in(room);
+        let st = self.lock();
+        let sharers = st.sharers_in(room);
         self.to_room(SERVER_ID, room, Event::Screens { sharers });
     }
 
     /// Sender vennelista på nytt til alle øktene på kontoen.
     fn push_friends(&self, account: &str) {
-        let event = self.lock().friends_event(account);
+        let st = self.lock();
+        let event = st.friends_event(account);
         self.send(SERVER_ID, Target::Account(account.into()), event);
     }
 
@@ -578,9 +712,11 @@ impl Hub {
                 room: LOBBY.into(),
                 key: None,
                 account: None,
-                voice: false,
+                voice: None,
+                stays: false,
                 sharing: false,
                 watching: None,
+                kicked: None,
             },
         );
         self.to_room(id, LOBBY, system(format!("{} kom inn", profile.name)));
@@ -594,12 +730,18 @@ impl Hub {
             last_account: None,
             token: None,
             failed_logins: 0,
-            in_voice: false,
+            voice: None,
             voice_window: (std::time::Instant::now(), 0),
             screen_window: (std::time::Instant::now(), 0),
             my_messages: Vec::new(),
+            registrations: 0,
+            key_changes: 0,
             device: None,
             last_sound: None,
+            mute_told: None,
+            activity: false,
+            sending: None,
+            receipts: VecDeque::new(),
         }
     }
 }
@@ -631,17 +773,29 @@ pub struct Client {
     /// Innloggingsnøkkelen økten brukte, så `/loggut` kan slette den.
     token: Option<String>,
     failed_logins: u32,
-    /// Kopi av om klienten er med i talekanalen, som `room`.
-    in_voice: bool,
+    /// Kopi av plassen i talekanalen. Serveren kan ta den fra oss: se
+    /// [`Client::in_voice`].
+    voice: Option<Seat>,
     /// Start på inneværende sekund og hvor mange lydbiter som er sendt i det.
     voice_window: (std::time::Instant, u32),
     /// Som `voice_window`, men antall byte skjermbilde.
     screen_window: (std::time::Instant, usize),
     /// Meldingene en gjest har skrevet, så de kan redigeres.
     my_messages: Vec<u64>,
+    /// Kontoer laget og nøkkelbytter gjort på denne tilkoblingen.
+    registrations: u32,
+    key_changes: u32,
     /// Enhetsnøkkelen klienten viste fram med `/enhet`.
     device: Option<String>,
     last_sound: Option<Instant>,
+    /// Sist vi forklarte en demping til en som tegner.
+    mute_told: Option<Instant>,
+    /// Har bedt om beskjed om meldinger i andre rom (`/uleste`).
+    activity: bool,
+    /// Meldingen som sendes med kvittering akkurat nå.
+    sending: Option<receipts::Sending>,
+    /// Kvitterte id-er for en gjest.
+    receipts: VecDeque<u64>,
 }
 
 /// Lytter på lyden i én talekanal eller på én delt skjerm. Lages når klienten
@@ -650,15 +804,38 @@ pub struct MediaListener {
     rx: broadcast::Receiver<Envelope>,
     id: u64,
     target: Target,
+    /// Plassen i talekanalen lytteren hører til (`None` for skjerm).
+    live: Option<Arc<AtomicBool>>,
 }
 
 impl MediaListener {
+    /// Det som allerede venter, uten å vente på mer.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(env) if env.target == self.target && env.from_id != self.id => {
+                    return Some(env.event);
+                }
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Neste bit fra noen andre. Henger vi etter, hoppes gamle biter over:
     /// det er bedre enn forsinkelse.
     pub async fn recv(&mut self) -> Option<Event> {
         loop {
             match self.rx.recv().await {
                 Ok(env) => {
+                    // Tatt ut av kanalen: også det som ligger i kø, forkastes.
+                    if self
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| !l.load(Ordering::Relaxed))
+                    {
+                        return None;
+                    }
                     if env.target == self.target && env.from_id != self.id {
                         return Some(env.event);
                     }
@@ -726,6 +903,7 @@ impl Client {
                 cells: st.canvas_string(&u.room),
             },
             Event::Voice {
+                room: u.room.clone(),
                 members: st.voice_in(&u.room),
             },
             Event::Screens {
@@ -735,16 +913,33 @@ impl Client {
     }
 
     pub fn in_voice(&self) -> bool {
-        self.in_voice
+        self.seat().is_some()
     }
 
-    /// En lytter for talekanalen i rommet klienten er i nå, hvis den er med i den.
+    /// Plassen i talekanalen, så lenge serveren lar oss beholde den.
+    fn seat(&self) -> Option<&Seat> {
+        self.voice.as_ref().filter(|s| s.live())
+    }
+
+    /// En lytter for talekanalen klienten er med i.
     pub fn voice_listener(&self) -> Option<MediaListener> {
-        self.in_voice.then(|| MediaListener {
+        self.seat().map(|seat| MediaListener {
             rx: self.hub.voice_tx.subscribe(),
             id: self.id,
-            target: Target::Voice(self.room.clone()),
+            target: Target::Voice(seat.room.clone()),
+            live: Some(seat.live.clone()),
         })
+    }
+
+    /// Lytter på riktig talekanal etter at klienten har gjort noe: ble med,
+    /// forlot eller byttet.
+    pub(crate) fn sync_voice(&self, listener: &mut Option<MediaListener>) {
+        let have = listener.as_ref().and_then(|l| l.live.as_ref());
+        match (self.seat(), have) {
+            (Some(seat), Some(live)) if Arc::ptr_eq(&seat.live, live) => {}
+            (None, None) => {}
+            _ => *listener = self.voice_listener(),
+        }
     }
 
     /// Hvem klienten ser på skjermen til nå.
@@ -758,6 +953,7 @@ impl Client {
             rx: self.hub.screen_tx.subscribe(),
             id: self.id,
             target: Target::Screen(sharer),
+            live: None,
         }
     }
 
@@ -771,6 +967,13 @@ impl Client {
                 }
                 {
                     let mut st = self.hub.lock();
+                    // Kastet ut mens vi var på vei hit.
+                    if st.users[&self.id].kicked.is_some() {
+                        return Vec::new();
+                    }
+                    if let Some(why) = self.muted_here(&st) {
+                        return reply(why);
+                    }
                     if st.users[&self.id].sharing {
                         return reply("Du deler allerede skjermen.");
                     }
@@ -871,12 +1074,13 @@ impl Client {
         let from = {
             let st = self.hub.lock();
             match st.users.get(&self.id) {
-                Some(me) if me.sharing => me.profile.name.clone(),
+                Some(me) if me.sharing && self.muted_here(&st).is_none() => me.profile.name.clone(),
                 _ => return,
             }
         };
         let _ = self.hub.screen_tx.send(Envelope {
             from_id: self.id,
+            notice: None,
             target: Target::Screen(self.id),
             event: Event::Screen {
                 from,
@@ -889,20 +1093,45 @@ impl Client {
         });
     }
 
-    /// `/tale`: blir med i (eller forlater) talekanalen i rommet.
+    /// `/tale`: blir med i talekanalen i rommet du står i, eller forlater den du er i.
     fn voice(&mut self, arg: &str) -> Vec<Event> {
         let leave = matches!(arg, "av" | "slutt" | "forlat" | "off" | "leave");
+        let now = self.seat().map(|s| s.room.clone());
         if leave {
-            if !self.in_voice {
-                return reply("Du er ikke i talekanalen.");
+            let Some(room) = now else {
+                return reply("Du er ikke i talen.");
+            };
+            // Du ba om det selv, så ingen `VoiceEnded`: den kunne kommet etter
+            // at appen har bedt om å bli med igjen.
+            self.voice = None;
+            if let Some((old, _)) = { self.hub.lock().end_voice(self.id) } {
+                self.hub.announce_voice(&old);
             }
-            self.set_voice(false);
-            return reply(format!("Du forlot talekanalen i #{}.", self.room));
+            return reply(format!("Du forlot talen i #{room}."));
         }
-        if self.in_voice {
-            return reply(format!("Du er allerede i talekanalen i #{}.", self.room));
+        if now.as_deref() == Some(self.room.as_str()) {
+            return reply(format!("Du er allerede i talen i #{}.", self.room));
         }
-        self.set_voice(true);
+        // Var du i en annen kanal, flytter du hit. Det er ikke å bli kastet ut,
+        // så ingen `VoiceEnded` til deg selv.
+        let seat = Seat::new(&self.room);
+        let old = {
+            let mut st = self.hub.lock();
+            // Kastet ut mens vi var på vei hit (se `Hub::evict`).
+            if st.users.get(&self.id).is_none_or(|u| u.kicked.is_some()) {
+                return Vec::new();
+            }
+            let old = st.end_voice(self.id);
+            if let Some(u) = st.users.get_mut(&self.id) {
+                u.voice = Some(seat.clone());
+            }
+            old
+        };
+        self.voice = Some(seat);
+        if let Some((old, _)) = old {
+            self.hub.announce_voice(&old);
+        }
+        self.hub.announce_voice(&self.room);
         // Inngangslyden din, hvis du har valgt en og den fortsatt finnes.
         let sound = self.account.as_ref().and_then(|name| {
             let st = self.hub.lock();
@@ -912,25 +1141,36 @@ impl Client {
         if let Some(sound) = sound {
             self.play_sound(&sound);
         }
-        reply(format!(
-            "Du er med i talekanalen i #{}. Bruk gjerne hodetelefoner, så unngår du ekko.",
+        let mut out = reply(format!(
+            "Du er med i talen i #{}. Bruk gjerne hodetelefoner, så unngår du ekko.",
             self.room
-        ))
+        ));
+        // Dempet kan man lytte, men ingen hører deg. Si det med en gang.
+        out.extend(self.silenced_here().map(system));
+        out
     }
 
-    fn set_voice(&mut self, on: bool) {
+    /// `/talefast`: klienten blir i talen når den bytter rom. Uten dette går man
+    /// ut, slik eldre klienter venter.
+    fn stay_in_voice(&mut self) -> Vec<Event> {
         if let Some(u) = self.hub.lock().users.get_mut(&self.id) {
-            u.voice = on;
+            u.stays = true;
         }
-        self.in_voice = on;
-        self.hub.announce_voice(&self.room);
+        Vec::new()
+    }
+
+    /// Navnet eller fargen er endret: oppdater lista i talekanalen.
+    fn refresh_voice(&self) {
+        if let Some(seat) = self.seat() {
+            self.hub.announce_voice(&seat.room);
+        }
     }
 
     /// Videresender en lydbit (`/v <base64>`) til de andre i talekanalen.
     /// Ugyldige eller for mange biter forkastes stille: lyd skal aldri gi feilmeldinger.
     pub fn voice_frame(&mut self, data: &str) {
         let data = data.trim();
-        if !self.in_voice || data.is_empty() || data.len() > crate::voice::MAX_FRAME_B64 {
+        if !self.in_voice() || data.is_empty() || data.len() > crate::voice::MAX_FRAME_B64 {
             return;
         }
         let (start, count) = &mut self.voice_window;
@@ -942,10 +1182,28 @@ impl Client {
         if *count > MAX_VOICE_FRAMES_PER_SEC {
             return;
         }
-        let from = self.profile().name;
+        // Serveren sin liste gjelder, og tilgangen sjekkes for hver bit.
+        let (from, room) = {
+            let st = self.hub.lock();
+            let Some(me) = st.users.get(&self.id).filter(|u| u.kicked.is_none()) else {
+                return;
+            };
+            match &me.voice {
+                Some(s)
+                    if st.shared.may_enter(&s.room, me.account.as_deref())
+                        && st
+                            .mute_reason(self.last_account.as_deref(), &s.room)
+                            .is_none() =>
+                {
+                    (me.profile.name.clone(), s.room.clone())
+                }
+                _ => return,
+            }
+        };
         let _ = self.hub.voice_tx.send(Envelope {
             from_id: self.id,
-            target: Target::Voice(self.room.clone()),
+            notice: None,
+            target: Target::Voice(room),
             event: Event::Audio {
                 from,
                 data: data.to_string(),
@@ -956,8 +1214,14 @@ impl Client {
     /// Behandler en linje fra brukeren: en kommando (`/…`) eller en melding.
     /// Returnerer hendelser som bare denne brukeren skal ha (svar og feilmeldinger).
     pub fn input(&mut self, line: &str) -> Vec<Event> {
+        // Styretegn (ANSI-koder, \r) skal ikke nå andres terminaler.
+        let line: String = line
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
         let line = line.trim();
-        if line.is_empty() {
+        // En utkastet økt får ikke gjøre noe mer i påvente av at den lukkes.
+        if line.is_empty() || self.kicked().is_some() {
             return Vec::new();
         }
         if let Some(cmd) = line.strip_prefix('/') {
@@ -983,6 +1247,7 @@ impl Client {
             "farge" | "color" => self.set_color(arg),
             "join" => self.join_room(arg),
             "tale" | "voice" => self.voice(arg),
+            "talefast" => self.stay_in_voice(),
             "skjerm" | "screen" => self.screen(arg),
             "rom" | "rooms" if !arg.is_empty() => self.join_room(arg),
             "rom" | "rooms" => {
@@ -1011,6 +1276,8 @@ impl Client {
                 None => reply("Skriv /søkdm <navn> <tekst>."),
             },
             "eldre" => self.older(arg),
+            "uleste" => self.unread(),
+            "kvittering" => self.receipt(arg),
             "avstemning" | "poll" => self.poll(arg),
             "fil" => self.reserve_file(arg),
             "vedlegg" => self.attach(arg),
@@ -1020,7 +1287,13 @@ impl Client {
             "inviter" | "invite" => self.invite(arg),
             "fjern" => self.remove_from_room(arg),
             "slettrom" => self.delete_room(),
+            "rominfo" => self.room_details(),
+            "moderator" => self.set_moderator(arg),
+            "romstum" => self.room_mute(arg),
+            "invitasjon" => self.invitation(arg),
+            "kode" => self.redeem(arg),
             "kast" | "utesteng" | "opphev" | "stum" => self.moderate(name, arg),
+            "serverinfo" => self.server_info(),
             "blokker" | "block" => self.block(arg, true),
             "opphevblokk" | "unblock" => self.block(arg, false),
             "emoji" => self.asset("emoji", arg),
@@ -1111,8 +1384,7 @@ impl Client {
                 }
             }
             "me" if arg.is_empty() => reply("Skriv /me <handling>, f.eks. /me danser"),
-            "me" if let Some(why) = self.silenced() => reply(why),
-            "me" => self.action(arg.chars().take(MAX_TEXT_LEN).collect()),
+            "me" => self.action(arg.into()),
             "roll" | "terning" => match games::roll(if arg.is_empty() { "1d6" } else { arg }) {
                 Ok(text) => self.action(format!("kaster {text}")),
                 Err(e) => reply(e),
@@ -1124,6 +1396,7 @@ impl Client {
                 games::eight_ball()
             )),
             "ttt" => self.ttt(arg),
+            "typing" if self.silenced_here().is_some() => Vec::new(),
             "typing" => {
                 let name = self.profile().name;
                 self.hub
@@ -1181,6 +1454,7 @@ impl Client {
         self.hub
             .to_room(self.id, &room, system(format!("{old} heter nå {new}")));
         self.hub.announce_room(&room);
+        self.refresh_voice();
         vec![system(format!("Du heter nå {new}")), self.me_event()]
     }
 
@@ -1199,6 +1473,7 @@ impl Client {
             room
         };
         self.hub.announce_room(&room);
+        self.refresh_voice();
         vec![system(format!("Fargen din er nå {color}")), self.me_event()]
     }
 
@@ -1207,6 +1482,7 @@ impl Client {
             Ok(room) => room,
             Err(e) => return reply(e),
         };
+        self.mark_room_read();
         let (old, name, screen, to_name) = {
             let mut st = self.hub.lock();
             if st.users[&self.id].room == new {
@@ -1215,19 +1491,31 @@ impl Client {
             if !st.shared.may_enter(&new, self.account.as_deref()) {
                 return reply(format!("#{new} er privat. Be eieren om en invitasjon."));
             }
+            if !st.rooms.contains_key(&new)
+                && !st.shared.rooms.contains_key(&new)
+                && st.rooms.len() >= MAX_ROOMS
+            {
+                return reply("Det er for mange rom på serveren. Bruk et som finnes.");
+            }
             self.claim_room(&mut st, &new);
             st.rooms.entry(new.clone()).or_default();
-            // Tale og skjermdeling hører til rommet: bytter man rom, går man ut.
+            // Skjermdeling hører til rommet. Det gjør tale også, for klienter
+            // som ikke har bedt om å bli (`/talefast`).
             let screen = st.stop_screen(self.id);
             let me = st.users.get_mut(&self.id).expect("brukeren finnes");
             let old = std::mem::replace(&mut me.room, new.clone());
-            me.voice = false;
+            let stays = me.stays;
             let name = me.profile.name.clone();
             let to_name = st.public_name(&new);
+            if !stays {
+                st.end_voice(self.id);
+            }
+            st.sweep_room(&old);
             (old, name, screen, to_name)
         };
         self.room = new.clone();
-        if std::mem::take(&mut self.in_voice) {
+        if self.voice.as_ref().is_some_and(|s| !s.live()) {
+            self.voice = None;
             self.hub.announce_voice(&old);
         }
         if screen {
@@ -1290,6 +1578,9 @@ impl Client {
                 return reply(format!("Du kan ikke sende meldinger til {to_name}."));
             }
         }
+        if let Some(why) = self.misplaced(&format!("@{to_name}")) {
+            return reply(why);
+        }
         let ts = now();
         // DM-er lagres når både avsender og mottaker har konto.
         let stored = self.account.is_some() && account.is_some();
@@ -1332,6 +1623,7 @@ impl Client {
                 ));
             }
         }
+        self.accepted();
         if stored {
             let lower = to_name.to_lowercase();
             let list = self.hub.lock().accounts.conversations(&to_name);
@@ -1370,8 +1662,21 @@ impl Client {
                 crate::accounts::MIN_PASSWORD
             ));
         }
+        if self.registrations >= MAX_REGISTRATIONS_EACH {
+            return reply("Du har laget nok kontoer for nå.");
+        }
         {
-            let st = self.hub.lock();
+            let mut st = self.hub.lock();
+            while st
+                .registrations
+                .front()
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(3600))
+            {
+                st.registrations.pop_front();
+            }
+            if st.registrations.len() >= MAX_REGISTRATIONS_PER_HOUR {
+                return reply("Det er laget veldig mange kontoer i det siste. Prøv igjen senere.");
+            }
             if st.accounts.exists(name) {
                 return reply(format!(
                     "{name} er allerede registrert. Logg inn med /logginn."
@@ -1395,8 +1700,10 @@ impl Client {
             if st.accounts.exists(name) {
                 return reply(format!("{name} ble nettopp registrert av noen andre."));
             }
+            st.registrations.push_back(Instant::now());
             st.accounts.register(name, hash, &color)
         };
+        self.registrations += 1;
         let mut out = vec![system(format!(
             "Velkommen, {name}! Kontoen er laget, og du blir logget inn automatisk neste gang."
         ))];
@@ -1415,7 +1722,7 @@ impl Client {
         // stenge deg ute ved å taste feil passord på kontoen din.
         let device = self.device.clone();
         let (hash, counter) = {
-            let st = self.hub.lock();
+            let mut st = self.hub.lock();
             let counter = match &device {
                 Some(d) if st.accounts.knows_device(name, d) => {
                     format!("{} {d}", name.to_lowercase())
@@ -1428,7 +1735,14 @@ impl Client {
                     "For mange feil passord på denne brukeren. Prøv igjen om {wait} s."
                 ));
             }
-            (st.accounts.get(name).map(|a| a.hash.clone()), counter)
+            let hash = st.accounts.get(name).map(|a| a.hash.clone());
+            // Forsøket telles før passordet sjekkes (og strykes om det stemmer), så
+            // mange samtidige tilkoblinger ikke kan gjette forbi ventetiden.
+            // Bare kontoer som finnes, så lista ikke kan fylles med tull.
+            if hash.is_some() {
+                st.login_failed(counter.clone());
+            }
+            (hash, counter)
         };
         // Sjekk passordet selv om kontoen ikke finnes, så svartiden ikke avslører det.
         let dummy = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
@@ -1437,10 +1751,6 @@ impl Client {
                 && hash.is_some();
         if !ok {
             self.failed_logins += 1;
-            // Bare kontoer som finnes, så lista ikke kan fylles med tull.
-            if hash.is_some() {
-                self.hub.lock().login_failed(counter);
-            }
             return reply("Feil brukernavn eller passord.");
         }
         let token = {
@@ -1521,6 +1831,18 @@ impl Client {
         if let Some(t) = &token {
             self.token = Some(t.clone());
         }
+        // Snakker man fra et annet rom den nye kontoen ikke slipper inn i, er
+        // det slutt: ellers hørte man videre på et privat rom.
+        let shut_out = {
+            let st = self.hub.lock();
+            self.seat()
+                .map(|s| s.room.clone())
+                .filter(|r| !st.shared.may_enter(r, self.account.as_deref()))
+        };
+        if let Some(room) = shut_out {
+            let ended = self.hub.lock().end_voice(self.id);
+            self.dropped_from_voice(self.id, ended, &format!("#{room} er privat."));
+        }
         if !old.eq_ignore_ascii_case(&new) {
             self.hub.to_room(
                 self.id,
@@ -1529,6 +1851,7 @@ impl Client {
             );
         }
         self.hub.announce_room(&room);
+        self.refresh_voice();
         let lower = new.to_lowercase();
         self.hub.presence_changed(&lower);
         // Ny innlogging med passord: gi enheten en nøkkel hvis den ikke har en.
@@ -1558,6 +1881,7 @@ impl Client {
             out.extend(st.card_event(&new));
             out.push(st.friends_event(&lower));
         }
+        out.extend(self.leave_if_private());
         out.extend(self.conversations());
         if unread > 0 {
             out.push(system(format!(
@@ -1569,10 +1893,14 @@ impl Client {
     }
 
     fn logout(&mut self) -> Vec<Event> {
+        self.mark_room_read();
         let Some(acc) = self.account.take() else {
             return reply("Du er ikke logget inn.");
         };
         let guest = format!("gjest-{}", self.id);
+        // Utlogget: ut av talen, uansett hvor man står.
+        self.voice = None;
+        self.hub.end_voice(self.id);
         let room = {
             let mut st = self.hub.lock();
             let shared = st.stop_screen(self.id);
@@ -1591,7 +1919,7 @@ impl Client {
         };
         self.hub.announce_room(&room);
         self.hub.presence_changed(&acc);
-        vec![
+        let mut out = vec![
             Event::LoggedOut,
             system(format!("Logget ut. Du er nå {guest}.")),
             self.me_event(),
@@ -1601,7 +1929,24 @@ impl Client {
                 incoming: Vec::new(),
                 outgoing: Vec::new(),
             },
-        ]
+        ];
+        out.extend(self.leave_if_private());
+        out
+    }
+
+    /// Byttet man konto eller logget ut i et privat rom man ikke slipper inn i
+    /// som den man nå er, går man til lobbyen.
+    fn leave_if_private(&mut self) -> Vec<Event> {
+        let allowed = self
+            .hub
+            .lock()
+            .shared
+            .may_enter(&self.room, self.account.as_deref());
+        if allowed {
+            Vec::new()
+        } else {
+            self.join_room(LOBBY)
+        }
     }
 
     fn conversations(&mut self) -> Vec<Event> {
@@ -1755,6 +2100,13 @@ impl Client {
             return reply("Ugyldig nøkkel.");
         }
         let mut st = self.hub.lock();
+        if st.users.get(&self.id).and_then(|u| u.key.as_deref()) == Some(key) {
+            return Vec::new();
+        }
+        if self.key_changes >= MAX_KEY_CHANGES {
+            return Vec::new();
+        }
+        self.key_changes += 1;
         if let Some(me) = st.users.get_mut(&self.id) {
             me.key = Some(key.to_string());
         }
@@ -1791,19 +2143,29 @@ impl Client {
     }
 
     fn action(&mut self, text: String) -> Vec<Event> {
+        if let Some(why) = self.silenced_here() {
+            return reply(why);
+        }
+        let text: String = text.chars().take(MAX_TEXT_LEN).collect();
         let event = Event::Action {
             from: self.profile(),
             text,
             ts: now(),
         };
         let room = self.room();
-        self.hub.record(&room, &event);
-        self.hub.to_room(self.id, &room, event);
+        if let Some(why) = self.misplaced(&format!("#{room}")) {
+            return reply(why);
+        }
+        if self.hub.record(&room, &event) {
+            self.hub.post(self.id, &room, event);
+            self.accepted();
+        }
         Vec::new()
     }
 
     fn broadcast_game(&self, room: &str) {
-        let game = self.hub.lock().rooms.get(room).and_then(|r| r.game.clone());
+        let st = self.hub.lock();
+        let game = st.rooms.get(room).and_then(|r| r.game.clone());
         self.hub.to_room(SERVER_ID, room, Event::Game { game });
     }
 
@@ -1815,14 +2177,16 @@ impl Client {
                 "Tre på rad: /ttt <navn> utfordrer, /ttt <1-9> setter merke, /ttt slutt avslutter.",
             );
         }
+        if let Some(why) = self.silenced_here() {
+            return reply(why);
+        }
 
         // Avslutt spillet.
         if arg == "slutt" || arg == "stopp" {
             let ended = {
                 let mut st = self.hub.lock();
-                let r = st.rooms.entry(room.clone()).or_default();
-                match &r.game {
-                    Some(g) if g.is_player(&me) => {
+                match st.rooms.get_mut(&room) {
+                    Some(r) if r.game.as_ref().is_some_and(|g| g.is_player(&me)) => {
                         r.game = None;
                         true
                     }
@@ -1840,7 +2204,7 @@ impl Client {
         if let Ok(cell) = arg.parse::<usize>() {
             let result = {
                 let mut st = self.hub.lock();
-                match st.rooms.entry(room.clone()).or_default().game.as_mut() {
+                match st.rooms.get_mut(&room).and_then(|r| r.game.as_mut()) {
                     Some(g) => g.play(&me, cell).map(|()| g.clone()),
                     None => Err("Det er ikke noe spill her. Start med /ttt <navn>.".into()),
                 }
@@ -1871,7 +2235,9 @@ impl Client {
                 return reply(format!("{arg} er ikke i dette rommet."));
             }
             let opponent = st.users[&target].profile.name.clone();
-            let r = st.rooms.entry(room.clone()).or_default();
+            let Some(r) = st.rooms.get_mut(&room) else {
+                return Vec::new();
+            };
             if r.game.as_ref().is_some_and(|g| !g.over) {
                 return reply("Det er allerede et spill i gang her. Avslutt med /ttt slutt.");
             }
@@ -1885,6 +2251,9 @@ impl Client {
     }
 
     fn image(&mut self, arg: &str) -> Vec<Event> {
+        if let Some(why) = self.silenced_here() {
+            return reply(why);
+        }
         let mut parts = arg.split_whitespace();
         let (Some(w), Some(h), Some(data)) = (parts.next(), parts.next(), parts.next()) else {
             return reply("Bruk /bilde <fil> i terminalklienten for å dele et bilde.");
@@ -1907,8 +2276,9 @@ impl Client {
             ts: now(),
         };
         let room = self.room();
-        self.hub.record(&room, &event);
-        self.hub.to_room(self.id, &room, event);
+        if self.hub.record(&room, &event) {
+            self.hub.post(self.id, &room, event);
+        }
         Vec::new()
     }
 
@@ -1926,26 +2296,47 @@ impl Client {
             Some(_) => return reply("Fargen må være 0–8."),
             None => color_index(&self.profile().color),
         };
+        if let Some(why) = self.silenced_here() {
+            // Når man tegner med musa kommer det mange: svar bare av og til.
+            if self
+                .mute_told
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return Vec::new();
+            }
+            self.mute_told = Some(Instant::now());
+            return reply(why);
+        }
         let room = self.room();
-        self.hub
-            .lock()
-            .rooms
-            .entry(room.clone())
-            .or_default()
-            .canvas[y as usize * CANVAS_W + x as usize] = c;
-        self.hub.to_room(SERVER_ID, &room, Event::Pixel { x, y, c });
+        // `get_mut`, ikke `entry`: et rom som nettopp ble slettet skal ikke
+        // oppstå igjen. Sendes under låsen, så alle får strekene i samme rekkefølge.
+        let mut st = self.hub.lock();
+        if let Some(r) = st.rooms.get_mut(&room) {
+            r.canvas[y as usize * CANVAS_W + x as usize] = c;
+            self.hub.to_room(SERVER_ID, &room, Event::Pixel { x, y, c });
+        }
         Vec::new()
     }
 
     fn clear_canvas(&mut self) -> Vec<Event> {
+        if let Some(why) = self.silenced_here() {
+            return reply(why);
+        }
         let room = self.room();
-        let cells = {
+        {
             let mut st = self.hub.lock();
-            st.rooms.entry(room.clone()).or_default().canvas.fill(0);
-            st.canvas_string(&room)
-        };
-        self.hub.to_room(SERVER_ID, &room, Event::Canvas { cells });
+            let Some(r) = st.rooms.get_mut(&room) else {
+                return Vec::new();
+            };
+            r.canvas.fill(0);
+            let cells = st.canvas_string(&room);
+            self.hub.to_room(SERVER_ID, &room, Event::Canvas { cells });
+        }
         self.action("tømte tegnebrettet 🧽".into())
+    }
+
+    fn kicked(&self) -> Option<Event> {
+        self.hub.lock().users.get(&self.id)?.kicked.clone()
     }
 
     /// Venter på neste hendelse som gjelder denne klienten.
@@ -1957,12 +2348,13 @@ impl Client {
         loop {
             match self.rx.recv().await {
                 Ok(env) => {
-                    if self.wants(&env.target) {
-                        return Some((env.from_id == self.id, self.seen(env.event)));
+                    if let Some(out) = self.deliver(env) {
+                        return Some(out);
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    return Some((false, system(format!("mistet {n} hendelser"))));
+                    let lost = || system(format!("mistet {n} hendelser"));
+                    return Some((false, self.kicked().unwrap_or_else(lost)));
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
@@ -1975,16 +2367,26 @@ impl Client {
         loop {
             match self.rx.try_recv() {
                 Ok(env) => {
-                    if self.wants(&env.target) {
-                        return Some((env.from_id == self.id, self.seen(env.event)));
+                    if let Some(out) = self.deliver(env) {
+                        return Some(out);
                     }
                 }
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                    return Some((false, system(format!("mistet {n} hendelser"))));
+                    let lost = || system(format!("mistet {n} hendelser"));
+                    return Some((false, self.kicked().unwrap_or_else(lost)));
                 }
                 Err(_) => return None,
             }
         }
+    }
+
+    /// Det klienten skal ha ut av en konvolutt: hendelsen selv, eller bare et
+    /// varsel om at det skjedde noe i et annet rom.
+    fn deliver(&self, env: Envelope) -> Option<(bool, Event)> {
+        if self.wants(&env.target) {
+            return Some((env.from_id == self.id, self.seen(env.event)));
+        }
+        Some((false, self.activity_from(&env)?))
     }
 
     /// Hendelsen slik denne klienten får se den.
@@ -2003,7 +2405,10 @@ impl Client {
             Target::User(id) => *id == self.id,
             Target::Room(room) => *room == self.room,
             Target::Account(name) => self.account.as_deref() == Some(name.as_str()),
-            Target::Voice(room) => self.in_voice && *room == self.room,
+            Target::Voice(room) => self.seat().is_some_and(|s| s.room == *room),
+            Target::VoiceState(room) => {
+                *room == self.room || self.seat().is_some_and(|s| s.room == *room)
+            }
             // Går bare i skjermkanalen, se [`MediaListener`].
             Target::Screen(_) => false,
         }
@@ -2012,10 +2417,19 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.mark_room_read();
         let (removed, screen) = {
             let mut st = self.hub.lock();
             let screen = st.stop_screen(self.id);
-            (st.users.remove(&self.id), screen)
+            let user = st.users.remove(&self.id);
+            if let Some(u) = &user {
+                st.sweep_room(&u.room);
+                if let Some(seat) = &u.voice {
+                    seat.live.store(false, Ordering::Relaxed);
+                    st.sweep_room(&seat.room);
+                }
+            }
+            (user, screen)
         };
         if let Some(u) = removed {
             self.hub.to_room(
@@ -2024,8 +2438,8 @@ impl Drop for Client {
                 system(format!("{} forlot chatten", u.profile.name)),
             );
             self.hub.announce_room(&u.room);
-            if u.voice {
-                self.hub.announce_voice(&u.room);
+            if let Some(seat) = &u.voice {
+                self.hub.announce_voice(&seat.room);
             }
             if screen {
                 self.hub.announce_screens(&u.room);
@@ -2259,7 +2673,7 @@ mod tests {
         let mut even = hub.join();
         let mut kari = hub.join();
         let mut ola = hub.join(); // i rommet, men ikke i talekanalen
-        assert!(texts(&even.input("/tale"))[0].contains("talekanalen"));
+        assert!(texts(&even.input("/tale"))[0].contains("talen"));
         kari.input("/tale");
         let mut kari_ears = kari.voice_listener().expect("Kari er med");
         let mut even_ears = even.voice_listener().expect("Even er med");
@@ -2281,7 +2695,7 @@ mod tests {
         // Ola får vite hvem som er i talekanalen.
         let mut members = None;
         while let Some((_, e)) = ola.try_recv() {
-            if let Event::Voice { members: m } = e {
+            if let Event::Voice { members: m, .. } = e {
                 members = Some(m.len());
             }
         }
@@ -2293,6 +2707,206 @@ mod tests {
         ola.voice_frame(&frame);
         assert!(texts(&ola.input("/tale av"))[0].contains("ikke"));
         assert_eq!(hub.lock().voice_in(LOBBY).len(), 1);
+    }
+
+    /// Hører `ears` noe akkurat nå?
+    async fn hears(ears: &mut MediaListener) -> bool {
+        let wait = std::time::Duration::from_millis(100);
+        matches!(
+            tokio::time::timeout(wait, ears.recv()).await,
+            Ok(Some(Event::Audio { .. }))
+        )
+    }
+
+    /// Alle talelistene og -beskjedene klienten har fått siden sist.
+    fn voice_news(client: &mut Client) -> (Vec<(String, usize)>, Vec<String>) {
+        let (mut lists, mut ended) = (Vec::new(), Vec::new());
+        while let Some((_, e)) = client.try_recv() {
+            match e {
+                Event::Voice { room, members } => lists.push((room, members.len())),
+                Event::VoiceEnded { room } => ended.push(room),
+                _ => {}
+            }
+        }
+        (lists, ended)
+    }
+
+    #[tokio::test]
+    async fn staying_in_voice_across_rooms() {
+        let hub = Hub::new();
+        let (mut even, mut kari, mut ola) = (hub.join(), hub.join(), hub.join());
+        even.input("/talefast");
+        even.input("/tale");
+        kari.input("/tale");
+        let mut even_ears = even.voice_listener().unwrap();
+        let mut kari_ears = kari.voice_listener().unwrap();
+        let frame = crate::voice::encode_b64(&[100; crate::voice::FRAME]);
+
+        even.input("/join spill");
+        assert!(even.in_voice());
+        voice_news(&mut even);
+        even.voice_frame(&frame);
+        assert!(
+            hears(&mut kari_ears).await,
+            "praten går fortsatt til lobbyen"
+        );
+        kari.voice_frame(&frame);
+        assert!(hears(&mut even_ears).await);
+        // Ola i lobbyen ser begge; Even får vite om endringer der praten er.
+        assert!(voice_news(&mut ola).0.contains(&(LOBBY.to_string(), 2)));
+        ola.input("/tale");
+        assert!(voice_news(&mut even).0.contains(&(LOBBY.to_string(), 3)));
+        // Den som står i spill og ikke snakker i lobbyen, får ikke vite noe om den.
+        let mut nils = hub.join();
+        nils.input("/join spill");
+        voice_news(&mut nils);
+        ola.input("/tale av");
+        assert!(voice_news(&mut nils).0.is_empty());
+
+        // Et nytt `/tale` flytter praten hit.
+        even.input("/tale");
+        kari.voice_frame(&frame);
+        assert!(!hears(&mut even_ears).await, "den gamle lytteren er stengt");
+        assert_eq!(hub.lock().voice_in(LOBBY).len(), 1);
+        assert_eq!(hub.lock().voice_in("spill").len(), 1);
+        even.input("/join lobby");
+        even.input("/tale av");
+        assert!(!even.in_voice());
+        assert!(hub.lock().voice_in("spill").is_empty());
+
+        // Uten `/talefast` går man ut ved rombytte, som før.
+        kari.input("/join spill");
+        assert!(!kari.in_voice());
+        assert!(hub.lock().voice_in(LOBBY).is_empty());
+    }
+
+    /// Even lager et rom, Kari blir med i talen der og går tilbake til lobbyen.
+    fn talking_from_outside(hub: &Hub) -> (Client, Client, MediaListener) {
+        let (mut even, mut kari) = (hub.join(), hub.join());
+        even.input("/registrer even hemmelig1");
+        kari.input("/registrer kari hemmelig1");
+        even.input("/join hytta");
+        kari.input("/talefast");
+        kari.input("/join hytta");
+        kari.input("/tale");
+        even.input("/tale");
+        let ears = kari.voice_listener().unwrap();
+        kari.input("/join lobby");
+        assert!(kari.in_voice());
+        voice_news(&mut kari);
+        (even, kari, ears)
+    }
+
+    /// Kari skal verken høre, snakke eller få vite hvem som er der.
+    async fn assert_shut_out(even: &mut Client, kari: &mut Client, mut ears: MediaListener) {
+        assert!(!kari.in_voice());
+        assert_eq!(voice_news(kari).1, ["hytta".to_string()]);
+        let frame = crate::voice::encode_b64(&[100; crate::voice::FRAME]);
+        even.voice_frame(&frame);
+        assert!(!hears(&mut ears).await);
+        assert!(kari.voice_listener().is_none());
+        let mut even_ears = even.voice_listener().unwrap();
+        kari.voice_frame(&frame);
+        assert!(!hears(&mut even_ears).await);
+        assert_eq!(hub_voice(even), 1);
+        even.input("/tale av");
+        even.input("/tale");
+        assert!(voice_news(kari).0.is_empty(), "ingen lister etterpå");
+    }
+
+    fn hub_voice(c: &Client) -> usize {
+        c.hub.lock().voice_in("hytta").len()
+    }
+
+    #[tokio::test]
+    async fn voice_from_outside_stops_when_access_does() {
+        // Tatt ut av rommet.
+        let hub = Hub::new();
+        let (mut even, mut kari, ears) = talking_from_outside(&hub);
+        even.input("/fjern kari");
+        assert_shut_out(&mut even, &mut kari, ears).await;
+
+        // Rommet ble privat: medlemmene får bli, gjester ikke.
+        let hub = Hub::new();
+        let (mut even, mut kari, mut ears) = talking_from_outside(&hub);
+        let mut gjest = hub.join();
+        gjest.input("/talefast");
+        gjest.input("/join hytta");
+        gjest.input("/tale");
+        let mut guest_ears = gjest.voice_listener().unwrap();
+        gjest.input("/join lobby");
+        even.input("/privat");
+        assert!(kari.in_voice(), "Kari var i talen og blir medlem");
+        assert!(!gjest.in_voice());
+        even.voice_frame(&crate::voice::encode_b64(&[100; crate::voice::FRAME]));
+        assert!(hears(&mut ears).await);
+        assert!(!hears(&mut guest_ears).await);
+        // Og mister hun medlemskapet, er det slutt.
+        voice_news(&mut kari);
+        even.input("/fjern kari");
+        assert_shut_out(&mut even, &mut kari, ears).await;
+
+        // Rommet slettes.
+        let hub = Hub::new();
+        let (mut even, mut kari, mut ears) = talking_from_outside(&hub);
+        even.input("/slettrom");
+        assert!(!kari.in_voice() && !even.in_voice());
+        assert_eq!(voice_news(&mut kari).1, ["hytta".to_string()]);
+        kari.voice_frame("AAAA");
+        assert!(!hears(&mut ears).await);
+        assert!(hub.lock().voice_in("hytta").is_empty());
+
+        // Utlogging.
+        let hub = Hub::new();
+        let (mut even, mut kari, ears) = talking_from_outside(&hub);
+        kari.input("/loggut");
+        assert_shut_out(&mut even, &mut kari, ears).await;
+
+        // Koblet fra.
+        let hub = Hub::new();
+        let (even, kari, _ears) = talking_from_outside(&hub);
+        assert_eq!(hub_voice(&even), 2);
+        drop(kari);
+        assert_eq!(hub_voice(&even), 1);
+    }
+
+    #[tokio::test]
+    async fn removed_sessions_stop_sharing_and_watching_at_once() {
+        let hub = Hub::new();
+        let (mut even, mut kari, mut ola) = (hub.join(), hub.join(), hub.join());
+        even.input("/registrer even hemmelig1");
+        kari.input("/registrer kari hemmelig1");
+        ola.input("/registrer ola hemmelig1");
+        for c in [&mut even, &mut kari, &mut ola] {
+            c.input("/join hytta");
+        }
+        kari.input("/skjerm");
+        ola.input("/skjerm se kari");
+        ola.input("/skjerm");
+        even.input("/skjerm se ola");
+        let sharer = even.watching().unwrap();
+        let mut eyes = even.screen_listener(sharer);
+        // Ola tas ut, men økta har ikke rukket å lukke seg ennå.
+        even.input("/fjern ola");
+        ola.screen_tile("100 100 0 0 AAAA");
+        assert!(eyes.try_recv().is_none(), "bildet kommer fortsatt fram");
+        assert!(ola.watching().is_none() && even.watching().is_none());
+        let sharers = hub.lock().sharers_in("hytta");
+        assert_eq!(sharers.len(), 1);
+        assert_eq!(sharers[0].viewers, 0);
+    }
+
+    #[tokio::test]
+    async fn switching_account_leaves_a_voice_channel_it_may_not_hear() {
+        let hub = Hub::new();
+        let (mut even, mut kari, ears) = talking_from_outside(&hub);
+        hub.join().input("/registrer ola hemmelig1");
+        even.input("/privat");
+        assert!(kari.in_voice(), "Kari ble medlem");
+        voice_news(&mut kari);
+        // Samme økt logger inn på en konto som ikke slipper inn i hytta.
+        kari.input("/logginn ola hemmelig1");
+        assert_shut_out(&mut even, &mut kari, ears).await;
     }
 
     #[tokio::test]

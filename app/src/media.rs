@@ -17,6 +17,8 @@ use rust_chat::net::{Link, open_transfer};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
+use crate::memo;
+
 /// Største bilde eller lyd som hentes av seg selv.
 pub const MAX_AUTO: u64 = 25 * 1024 * 1024;
 /// Største fil som kan lagres ned.
@@ -26,6 +28,13 @@ const MAX_TEXTURES: usize = 256 * 1024 * 1024;
 /// Utpakket størrelse for ett bilde, med alle rutene i en animasjon.
 const MAX_DECODED: usize = 64 * 1024 * 1024;
 const MAX_SIDE: u32 = 1600;
+/// Flest ruter i en animasjon. Hver blir en egen tekstur, så bitte små ruter må
+/// begrenses i antall, ikke bare i byte.
+const MAX_FRAMES: usize = 600;
+/// Største side i den store visningen, på utklippstavla og i innlimte bilder.
+const MAX_FULL_SIDE: u32 = 4096;
+/// Samlet plass til hentede talemeldinger.
+const MAX_MEMOS: usize = 24 * 1024 * 1024;
 const MAX_ANIMATED_SIDE: u32 = 480;
 
 /// Bildet slik det ser ut nå.
@@ -67,6 +76,15 @@ pub enum Done {
         name: String,
         error: String,
     },
+    /// Et innlimt bilde er pakket til PNG, med et lite bilde til forhåndsvisningen.
+    Pasted {
+        place: String,
+        png: Vec<u8>,
+        thumb: ColorImage,
+    },
+    /// Et bilde som skal på utklippstavla.
+    Copy(ColorImage),
+    CopyFailed,
 }
 
 #[derive(Default)]
@@ -76,6 +94,17 @@ struct State {
     pictures: HashMap<String, Slot>,
     /// Pågående overføringer: navn, og hvor mye av totalen som er ferdig.
     progress: HashMap<String, (String, u64, u64)>,
+    /// Opplastingene, så de kan avbrytes.
+    tasks: HashMap<String, tokio::task::AbortHandle>,
+    /// Det ene bildet som vises stort, i høyere oppløsning.
+    full: Option<(String, Option<Picture>)>,
+    memos: HashMap<String, Memo>,
+}
+
+enum Memo {
+    Loading,
+    Ready(Arc<memo::Clip>),
+    Failed,
 }
 
 struct Media {
@@ -119,6 +148,8 @@ pub fn set_server(label: &str) {
     if st.server != label {
         st.server = label.into();
         st.pictures.clear();
+        st.full = None;
+        st.memos.clear();
     }
     // Prøv på nytt det som feilet mens vi var frakoblet.
     st.pictures.retain(|_, s| !matches!(s, Slot::Failed(..)));
@@ -130,11 +161,203 @@ pub fn poll() -> Vec<Done> {
     rx.try_iter().collect()
 }
 
-/// Pågående overføringer: navn, ferdig og totalt.
-pub fn progress() -> Vec<(String, u64, u64)> {
-    let mut list: Vec<_> = lock().progress.values().cloned().collect();
+/// Nedlastinger som pågår: navn, ferdig og totalt.
+pub fn downloading() -> Vec<(String, u64, u64)> {
+    let mut list: Vec<_> = lock()
+        .progress
+        .iter()
+        .filter(|(tag, _)| tag.starts_with("ned-"))
+        .map(|(_, p)| p.clone())
+        .collect();
     list.sort();
     list
+}
+
+/// Hvor mange byte av opplastingen `tag` som er sendt.
+pub fn sent(tag: &str) -> u64 {
+    lock().progress.get(tag).map_or(0, |p| p.1)
+}
+
+/// Avbryter en opplasting. Tilkoblingen slippes, og serveren frigjør plassen.
+pub fn cancel(tag: &str) {
+    let mut st = lock();
+    if let Some(task) = st.tasks.remove(tag) {
+        task.abort();
+    }
+    st.progress.remove(tag);
+}
+
+/// En billett vi ikke skal bruke likevel: ta den i bruk og legg på, så plassen
+/// ikke står reservert til den utløper.
+pub fn discard(ticket: String) {
+    let server = lock().server.clone();
+    media().rt.spawn(async move {
+        let Ok(Link {
+            mut writer, quic, ..
+        }) = open_transfer(&server).await
+        else {
+            return;
+        };
+        let line = format!("/fil-opp {ticket}\n");
+        let _ = writer.write_all(line.as_bytes()).await;
+        let _ = writer.shutdown().await;
+        Link::close_quic(quic).await;
+    });
+}
+
+/// Pakker et bilde fra utklippstavla til PNG utenfor vinduets tråd.
+pub fn paste(ctx: &egui::Context, place: String, img: Arc<ColorImage>) {
+    let ctx = ctx.clone();
+    media().rt.spawn_blocking(move || {
+        if let Some((png, thumb)) = pack(&img) {
+            let _ = media().done.send(Done::Pasted { place, png, thumb });
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// PNG-en som sendes (høyst [`MAX_FULL_SIDE`]) og et lite bilde til forhåndsvisningen.
+fn pack(img: &ColorImage) -> Option<(Vec<u8>, ColorImage)> {
+    let rgba: Vec<u8> = img
+        .pixels()
+        .iter()
+        .flat_map(|p| p.to_srgba_unmultiplied())
+        .collect();
+    let [w, h] = img.resolution();
+    let img = RgbaImage::from_raw(w.try_into().ok()?, h.try_into().ok()?, rgba)?;
+    let img = shrink(img, MAX_FULL_SIDE);
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some((out.into_inner(), color_image(&shrink(img, 128))))
+}
+
+fn color_image(img: &RgbaImage) -> ColorImage {
+    let size = [img.width() as usize, img.height() as usize];
+    ColorImage::from_rgba_unmultiplied(size, img.as_raw())
+}
+
+/// Bildet i høy oppløsning, til den store visningen. `None` mens det hentes,
+/// eller for animasjoner (de vises med [`image`]). Bare ett holdes i minnet.
+pub fn full(ctx: &egui::Context, file: &str) -> Option<Frame> {
+    if !files::valid_id(file) {
+        return None;
+    }
+    let side = ctx.input(|i| i.max_texture_side) as u32;
+    let side = side.min(MAX_FULL_SIDE);
+    let mut st = lock();
+    if let Some((id, picture)) = &st.full
+        && id == file
+    {
+        let (texture, _) = picture.as_ref()?.frames.first()?;
+        let [w, h] = texture.resolution();
+        return Some(Frame {
+            id: texture.id(),
+            size: vec2(w as f32, h as f32),
+        });
+    }
+    if st.server.is_empty() {
+        return None;
+    }
+    st.full = Some((file.into(), None));
+    let server = st.server.clone();
+    drop(st);
+    let (ctx, file) = (ctx.clone(), file.to_string());
+    media().rt.spawn(async move {
+        let Some(mut frames) = fetch_decoded(&server, &file, side).await else {
+            return;
+        };
+        if frames.len() != 1 {
+            return;
+        }
+        frames.truncate(1);
+        let picture = upload_textures(&ctx, &file, frames);
+        // Er man gått videre til et annet bilde, kastes dette.
+        if let Some((id, slot)) = &mut lock().full
+            && *id == file
+        {
+            *slot = Some(picture);
+        }
+        ctx.request_repaint();
+    });
+    None
+}
+
+/// Den store visningen er lukket.
+pub fn close_full() {
+    lock().full = None;
+}
+
+/// Henter bildet og gjør det klart for utklippstavla.
+pub fn copy(ctx: &egui::Context, file: &str) {
+    if !files::valid_id(file) {
+        return;
+    }
+    let (ctx, server, file) = (ctx.clone(), lock().server.clone(), file.to_string());
+    media().rt.spawn(async move {
+        let frames = fetch_decoded(&server, &file, MAX_FULL_SIDE).await;
+        let msg = match frames.and_then(|f| f.into_iter().next()) {
+            Some((img, _)) => Done::Copy(color_image(&img)),
+            None => Done::CopyFailed,
+        };
+        let _ = media().done.send(msg);
+        ctx.request_repaint();
+    });
+}
+
+async fn fetch_decoded(server: &str, file: &str, side: u32) -> Option<Vec<(RgbaImage, f64)>> {
+    let data = fetch(server, file, MAX_AUTO).await.ok()?;
+    // Ett om gangen: store bilder tar mye minne mens de pakkes ut.
+    let _one = media().decoding.acquire().await;
+    tokio::task::spawn_blocking(move || decode(&data, side))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// En talemelding, hentet første gang den vises. `Err` hvis den ikke lar seg spille.
+pub fn memo(ctx: &egui::Context, file: &str) -> Result<Option<Arc<memo::Clip>>, ()> {
+    if !files::valid_id(file) {
+        return Err(());
+    }
+    let mut st = lock();
+    match st.memos.get(file) {
+        Some(Memo::Ready(c)) => return Ok(Some(c.clone())),
+        Some(Memo::Loading) => return Ok(None),
+        Some(Memo::Failed) => return Err(()),
+        None => {}
+    }
+    if st.server.is_empty() {
+        return Ok(None);
+    }
+    let held: usize = st
+        .memos
+        .values()
+        .map(|m| match m {
+            Memo::Ready(c) => c.wav.len(),
+            _ => 0,
+        })
+        .sum();
+    if held > MAX_MEMOS {
+        st.memos.retain(|_, m| !matches!(m, Memo::Ready(_)));
+    }
+    st.memos.insert(file.into(), Memo::Loading);
+    let server = st.server.clone();
+    drop(st);
+    let (ctx, file) = (ctx.clone(), file.to_string());
+    media().rt.spawn(async move {
+        let clip = fetch(&server, &file, memo::MAX_BYTES)
+            .await
+            .ok()
+            .and_then(memo::read);
+        let slot = clip.map_or(Memo::Failed, |c| Memo::Ready(Arc::new(c)));
+        let mut st = lock();
+        if st.server == server {
+            st.memos.insert(file, slot);
+        }
+        drop(st);
+        ctx.request_repaint();
+    });
+    Ok(None)
 }
 
 /// Er bildet klart til å vises?
@@ -194,7 +417,7 @@ pub fn image(ctx: &egui::Context, file: &str) -> Option<Frame> {
             Ok(data) => {
                 // Ett om gangen: store bilder tar mye minne mens de pakkes ut.
                 let _one = media().decoding.acquire().await;
-                tokio::task::spawn_blocking(move || decode(&data))
+                tokio::task::spawn_blocking(move || decode(&data, MAX_SIDE))
                     .await
                     .ok()
                     .flatten()
@@ -260,13 +483,13 @@ fn make_room(st: &mut State) {
 }
 
 /// Pakker ut et bilde fra en fremmed: PNG, JPEG, GIF eller WebP.
-fn decode(data: &[u8]) -> Option<Vec<(RgbaImage, f64)>> {
-    std::panic::catch_unwind(|| decode_inner(data))
+fn decode(data: &[u8], side: u32) -> Option<Vec<(RgbaImage, f64)>> {
+    std::panic::catch_unwind(|| decode_inner(data, side))
         .ok()
         .flatten()
 }
 
-fn decode_inner(data: &[u8]) -> Option<Vec<(RgbaImage, f64)>> {
+fn decode_inner(data: &[u8], side: u32) -> Option<Vec<(RgbaImage, f64)>> {
     use image::ImageFormat;
     let format = image::guess_format(data).ok()?;
     let reader = || {
@@ -304,7 +527,7 @@ fn decode_inner(data: &[u8]) -> Option<Vec<(RgbaImage, f64)>> {
             let secs = if ms < 20.0 { 0.1 } else { ms / 1000.0 };
             let img = shrink(f.into_buffer(), MAX_ANIMATED_SIDE);
             bytes += img.as_raw().len();
-            if bytes > MAX_DECODED {
+            if bytes > MAX_DECODED || out.len() == MAX_FRAMES {
                 break;
             }
             out.push((img, secs));
@@ -317,7 +540,7 @@ fn decode_inner(data: &[u8]) -> Option<Vec<(RgbaImage, f64)>> {
     if let Some(turn) = turn {
         img.apply_orientation(turn); // bilder fra telefoner ligger ofte på siden
     }
-    Some(vec![(shrink(img.to_rgba8(), MAX_SIDE), 0.0)])
+    Some(vec![(shrink(img.to_rgba8(), side), 0.0)])
 }
 
 fn shrink(img: RgbaImage, side: u32) -> RgbaImage {
@@ -398,7 +621,10 @@ pub fn upload(ctx: &egui::Context, tag: &str, name: &str, ticket: String, size: 
     lock()
         .progress
         .insert(tag.clone(), (format!("↑ {name}"), 0, size));
-    media().rt.spawn(async move {
+    let key = tag.clone();
+    // Låsen holdes til håndtaket er lagret, så oppgaven ikke rekker å bli ferdig før.
+    let mut st = lock();
+    let task = media().rt.spawn(async move {
         let report = watcher(&ctx, &tag);
         let send = async {
             let Link {
@@ -431,6 +657,7 @@ pub fn upload(ctx: &egui::Context, tag: &str, name: &str, ticket: String, size: 
         };
         finish(&ctx, &tag, msg);
     });
+    st.tasks.insert(key, task.abort_handle());
 }
 
 /// Lagrer en fil i nedlastingsmappa.
@@ -443,7 +670,7 @@ pub fn save(ctx: &egui::Context, file: &str, name: &str, size: u64) {
     if lock().progress.contains_key(&tag) {
         return;
     }
-    let (file, name) = (file.to_string(), files::sanitize_name(name));
+    let (file, name) = (file.to_string(), files::saved_name(name));
     lock()
         .progress
         .insert(tag.clone(), (format!("↓ {name}"), 0, size));
@@ -501,7 +728,11 @@ fn watcher(ctx: &egui::Context, tag: &str) -> impl FnMut(u64) + use<> {
 }
 
 fn finish(ctx: &egui::Context, tag: &str, msg: Done) {
-    lock().progress.remove(tag);
+    {
+        let mut st = lock();
+        st.progress.remove(tag);
+        st.tasks.remove(tag);
+    }
     let _ = media().done.send(msg);
     ctx.request_repaint();
 }
@@ -557,11 +788,11 @@ pub fn human(size: u64) -> String {
 /// GIF og WebP beholdes som de er, så animasjonen blir med.
 pub fn prepare(data: Vec<u8>, side: u32) -> Option<(Vec<u8>, &'static str)> {
     match image::guess_format(&data).ok()? {
-        image::ImageFormat::Gif => return decode(&data).map(|_| (data, "gif")),
-        image::ImageFormat::WebP => return decode(&data).map(|_| (data, "webp")),
+        image::ImageFormat::Gif => return decode(&data, MAX_SIDE).map(|_| (data, "gif")),
+        image::ImageFormat::WebP => return decode(&data, MAX_SIDE).map(|_| (data, "webp")),
         _ => {}
     }
-    let (img, _) = decode(&data)?.into_iter().next()?;
+    let (img, _) = decode(&data, MAX_SIDE)?.into_iter().next()?;
     let mut out = Cursor::new(Vec::new());
     shrink(img, side)
         .write_to(&mut out, image::ImageFormat::Png)
@@ -583,7 +814,7 @@ mod tests {
 
     #[test]
     fn decodes_and_shrinks_images() {
-        let big = decode(&png(4000, 1000)).unwrap();
+        let big = decode(&png(4000, 1000), MAX_SIDE).unwrap();
         assert_eq!(big[0].0.dimensions(), (1600, 400));
         let mut gif = Vec::new();
         {
@@ -598,16 +829,39 @@ mod tests {
                 e.encode_frame(f).unwrap();
             }
         }
-        let frames = decode(&gif).unwrap();
+        let frames = decode(&gif, MAX_SIDE).unwrap();
         assert_eq!((frames.len(), frames[0].0.width()), (3, 480));
         assert!((frames[0].1 - 0.05).abs() < 0.001);
-        assert!(decode(b"ikke et bilde").is_none());
-        assert!(decode(&png(10, 10)[..30]).is_none());
+        assert!(decode(b"ikke et bilde", MAX_SIDE).is_none());
+        assert!(decode(&png(10, 10)[..30], MAX_SIDE).is_none());
         let (small, ext) = prepare(png(800, 400), 128).unwrap();
         assert_eq!(
-            (decode(&small).unwrap()[0].0.dimensions(), ext),
+            (decode(&small, MAX_SIDE).unwrap()[0].0.dimensions(), ext),
             ((128, 64), "png")
         );
+    }
+
+    #[test]
+    fn an_animation_with_endless_tiny_frames_is_cut() {
+        let mut gif = Vec::new();
+        {
+            let mut e = image::codecs::gif::GifEncoder::new(&mut gif);
+            for _ in 0..3000 {
+                e.encode_frame(image::Frame::new(RgbaImage::new(1, 1)))
+                    .unwrap();
+            }
+        }
+        assert_eq!(decode(&gif, MAX_SIDE).unwrap().len(), MAX_FRAMES);
+    }
+
+    #[test]
+    fn packs_pasted_images() {
+        let img = ColorImage::filled([6000, 100], egui::Color32::RED);
+        let (data, thumb) = pack(&img).unwrap();
+        let back = decode(&data, MAX_FULL_SIDE).unwrap();
+        assert_eq!(back[0].0.width(), MAX_FULL_SIDE);
+        assert_eq!(back[0].0.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(thumb.resolution()[0], 128);
     }
 
     #[test]

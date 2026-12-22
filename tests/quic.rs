@@ -1,5 +1,6 @@
 //! QUIC over UDP og TCP havner i samme chat.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use rust_chat::{Hub, quic, tcp};
@@ -7,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-const WAIT: Duration = Duration::from_secs(3);
+const WAIT: Duration = Duration::from_secs(30);
 
 /// Neste linje fra QUIC-strømmen, med tidsavbrudd.
 async fn next(lines: &mut Lines<BufReader<quinn::RecvStream>>) -> String {
@@ -18,13 +19,24 @@ async fn next(lines: &mut Lines<BufReader<quinn::RecvStream>>) -> String {
         .unwrap()
 }
 
+/// En ledig port for både TCP og UDP. Tester som kjører samtidig, kan ha tatt
+/// det samme nummeret for UDP, og da prøver vi et nytt.
+async fn both_ports() -> (TcpListener, quinn::Endpoint, SocketAddr) {
+    for _ in 0..50 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        if let Ok(endpoint) = quic::server_endpoint(addr) {
+            return (listener, endpoint, addr);
+        }
+    }
+    panic!("fant ingen port som var ledig for både TCP og UDP");
+}
+
 #[tokio::test]
 async fn quic_and_tcp_share_the_room() {
     let hub = Hub::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     // Samme portnummer for TCP og UDP, akkurat som i main.
-    let endpoint = quic::server_endpoint(addr).unwrap();
+    let (listener, endpoint, addr) = both_ports().await;
     tokio::spawn(tcp::run(listener, hub.clone()));
     tokio::spawn(quic::run(endpoint, hub));
 

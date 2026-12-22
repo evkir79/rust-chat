@@ -1,0 +1,36 @@
+# systemd-tjeneste for chat-serveren. Kopier til /etc/systemd/system/rust-chat.service.
+# Se docs/SERVER.md.
+
+[Unit]
+Description=rust-chat-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rust-chat
+Group=rust-chat
+ExecStart=/usr/local/bin/rust-chat-server
+# Alle filene serveren lagrer havner her (/var/lib/rust-chat).
+StateDirectory=rust-chat
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/rust-chat
+UMask=0077
+
+Environment=CHAT_ADDR=0.0.0.0:8080
+# Egne innstillinger (CHAT_ADMINS, ANTHROPIC_API_KEY …). Filen er valgfri.
+EnvironmentFile=-/etc/rust-chat.env
+
+Restart=on-failure
+RestartSec=2
+# Serveren sier fra til klientene og avslutter selv i løpet av noen sekunder.
+TimeoutStopSec=15
+LimitNOFILE=8192
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target

@@ -108,6 +108,13 @@ impl Store {
         ))
     }
 
+    /// Ber operativsystemet skrive alt til disken, før serveren stopper.
+    pub fn sync(&self) {
+        if let Ok(f) = self.file.lock() {
+            let _ = f.sync_all();
+        }
+    }
+
     pub fn append(&self, room: &str, event: &Event) {
         let line = Line {
             room: room.into(),

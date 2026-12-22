@@ -1,6 +1,10 @@
 # rust-chat
 
-En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen **skrivebordsapp** laget med [egui](https://github.com/emilk/egui) og en terminalklient laget med [ratatui](https://ratatui.rs). Venner, egne profilkort, rom, filer, egne emojier, talechat, skjermdeling, lydtavle, private meldinger med ende-til-ende-kryptering, spill og en Claude-bot. Alt er gratis for alle: ingen betalt utgave. Over TCP og QUIC (UDP), og testet med 1000 samtidige klienter. Ingen HTML, ingen nettleser: alt er Rust.
+En chat-server i Rust, bygget på [tokio](https://tokio.rs), med en egen **skrivebordsapp** laget med [egui](https://github.com/emilk/egui) og en terminalklient laget med [ratatui](https://ratatui.rs). Serveren tar imot tilkoblinger over TCP og QUIC (UDP) på samme port.
+
+Appen har venner, profilkort, rom med romstyring og invitasjonskoder, uleste meldinger, filer og bilder, talemeldinger, talechat, skjermdeling, private meldinger med ende-til-ende-kryptering, spill og en Claude-bot. Det finnes ingen betalt utgave. Alt er skrevet i Rust, også brukergrensesnittet: ingen HTML og ingen nettleser.
+
+Hva som er nytt i neste versjon, står i [docs/ENDRINGER.md](docs/ENDRINGER.md).
 
 ![Skrivebordsappen i «terminal-noir» med et profilkort åpent](docs/app-profilkort.png)
 
@@ -30,27 +34,23 @@ En asynkron chat-server i Rust, bygget på [tokio](https://tokio.rs), med en ege
 
 ## Skrivebordsappen
 
-En egen app i stedet for en nettside: et vindu tegnet med GPU via egui, i ren Rust. Den kobler til samme server som terminalklienten.
+Appen kobler til samme server som terminalklienten. Utseendet heter «terminal-noir»: fosfortekst på mørk bakgrunn, skrivemaskinfont og valgfrie skannlinjer. Fosforfarge (`rav`, `grønn`, `is` og fem andre, eller en egen `#hex`) velges med `/fosfor`, og skannlinjene slås av og på med `/crt`. Innstillingene finner du med Ctrl/Cmd+,.
 
-Appen har sitt eget uttrykk, «terminal-noir»: fosfortekst på nesten svart bakgrunn, som en gammel terminalskjerm, men med alt du venter av en moderne chat.
+- **Chat og uleste**: rom med nye meldinger er merket, og nye meldinger får en strek i loggen. Hold pekeren over en melding for å svare, reagere, redigere, slette, feste eller kopiere den. `/søk` og `/festet` finnes, og eldre meldinger hentes øverst i loggen. En melding kan være 4000 tegn, og Shift+Enter gir ny linje.
+- **Rom og romstyring**: høyreklikk et rom, eller klikk navnet øverst, for å styre det: emne, medlemmer, moderatorer, invitasjonskoder og festede meldinger. `/privat` gjør et rom usynlig for andre, og `/inviter` slipper inn enkeltpersoner. Med `/invitasjon ny` lager eieren en kode (med tidsfrist og antall bruk), og andre bruker den med `/kode <kode>`. Eieren og moderatorene kan slette andres meldinger og dempe folk i rommet. Administratorer på serveren kan utestenge kontoer.
+- **Tale med støydemping og trykk for å snakke**: trykk «bli med i tale» i rommet. Støydemping (RNNoise) kan slås av og på. Du kan la appen sende når du snakker, eller sende bare mens en tast holdes nede (Alt, Ctrl på Mac, eller F8). Du ser hvem som snakker, har en mikrofonmåler, og kan dempe mikrofonen med Ctrl/Cmd+M. Klikk på et navn for å stille lydstyrken for den personen.
+- **Tale på tvers av rom**: med `/talefast`, som appen sender selv, blir du i talen når du bytter rom. Et nytt `/tale` flytter samtalen til rommet du er i.
+- **Ekkodemping** finnes, men er av som standard. Den er bare prøvd på syntetisk lyd, ikke med ekte mikrofon og høyttaler (se nederst).
+- **Skjermdeling**: trykk «del skjermen» i venstre panel, eller skriv `/skjerm`. Du velger skjerm eller vindu med forhåndsbilde, og kvalitet: skarp tekst eller jevn bevegelse. Opptil fire kan dele i samme rom. `/skjerm se <navn>` ser på en annens skjerm, `/skjerm lukk` lukker visningen, og `/skjerm av` stopper din deling. Ser ingen på, fanges ingenting. Du må være innlogget for å dele. Virker på Mac og Windows; på Linux kan du foreløpig bare se på andres skjerm. På Mac må appen få tilgang under Systeminnstillinger → Personvern og sikkerhet → Skjermopptak, og startes på nytt etterpå. Skjermdelingen er ikke ende-til-ende-kryptert.
+- **Talemeldinger, filer og bilder**: ●-knappen ved meldingsfeltet tar opp en talemelding. `+`-knappen, eller å dra en fil inn i vinduet, deler en fil. Du kan lime inn et bilde fra utklippstavla og se forhåndsvisningen før du sender. Opplastinger står i kø, og du kan avbryte dem. Største fil er 200 MB som standard. Bilder og animerte GIF-er vises i chatten, og bilder kan vises stort.
+- **Egne emojier, klistremerker og lydtavle (Ctrl/Cmd+E)**: last opp bilder, animerte GIF-er og lyder, så kan alle på serveren bruke dem i alle rom og samtaler. Lydtavla spilles for alle i talekanalen.
+- **Venner og profilkort**: send og godta venneforespørsler, se hvem som er pålogget, og start en samtale med ett klikk. Profilkortet har banner tegnet med skyggetegn, animert ASCII-effekt, aksentfarge, avatar, status, bio, egne bilder og avatarrammer. Du ser en forhåndsvisning mens du redigerer.
+- **Lyder**: 19 lydeffekter for meldinger, nevninger, DM-er, venner som logger på, tale, skjermdeling, knapper og feil. Styr dem med `/lyd 0-100`, `/lyd av` eller `/lyd på`. Standard er 70. Lydene er myke toner som lages i koden, og høye lydfiler fra andre dempes.
+- **Varsler**: private meldinger, nevninger, svar og venneforespørsler kan gi varsel fra systemet når du ikke ser på vinduet. Velg med `/varsler alle`, `nevninger` eller `av`. På Mac kan du svare i varselet, og appen kjører videre i bakgrunnen når du lukker vinduet (Cmd+Q avslutter). På Windows og Linux må vinduet være åpent eller minimert.
+- **Kobler seg igjen**: etter et brudd går appen tilbake til samme rom og samtale, og meldingene på skjermen blir stående mens den er frakoblet. Innloggingen huskes, og appen spretter i Docken ved nevninger og DM-er.
+- **Ny versjon**: appen ser etter ny versjon ved oppstart og to ganger i døgnet, og viser en stripe med nedlastingsknapp (`/oppdatering`).
 
-- **Fosforskjerm**: skrivemaskinfont overalt, rammer med tittelen i kanten, svake CRT-skannlinjer og glød. Velg mellom rav, grønn og is (blå) fosfor, og slå CRT-effekten av og på. Valgene lagres
-- **Logg som i en terminal-IRC**: klokkeslett, navn i en egen kolonne og teksten. Nevninger vises invertert, og nye meldinger skrives inn tegn for tegn
-- **Forslag mens du skriver**: `/` viser alle kommandoene med forklaring, og etter kommandoen foreslås navn, rom, bannere, effekter og farger. `@` foreslår navn å nevne. Tab fullfører, Enter kjører, og pil opp blar i det du har sendt
-- **Alle kommandoene virker**: også kryptert DM (`/emsg`), bilder (`/bilde`, eller dra filen inn i vinduet), tre på rad med klikkbart brett, `/nøkkel`, `/tema` og `/avslutt`
-- **Kommandopalett (Ctrl+K)**: hopp til rom (`#`), personer (`@`) eller handlinger (`>`), eller lag et nytt rom. Ctrl+P åpner profilen og Ctrl+F vennene
-- **Meldinger**: hold pekeren over en melding for å svare, reagere, redigere, slette, feste eller kopiere. Shift+Enter gir ny linje, og en melding kan ha 4000 tegn. `||skjult tekst||` vises først når pekeren er over. Søk med `/søk`, se festede med `/festet`, og hent eldre meldinger øverst i loggen
-- **Filer**: dra dem inn i vinduet, lim inn et bilde fra utklippstavla eller trykk `+`. Opptil 200 MB per fil. Bilder og GIF-er vises i chatten, og lydfiler kan spilles av
-- **Egne emojier, klistremerker og lydtavle (Ctrl+E)**: last opp bilder, animerte GIF-er og lyder, så kan alle på serveren bruke dem i alle rom og samtaler. Lydtavla spilles for alle i talekanalen
-- **Talechat**: hvert rom har en talekanal. Trykk «bli med i tale» (eller skriv `/tale`), og snakk. Du ser hvem som snakker, har en mikrofonmåler, og kan dempe (Ctrl+M) eller slå av lyden. Klikk på et navn for å stille lydstyrken for den personen. Velg en inngangslyd med `/inngangslyd`. Bruk hodetelefoner, så unngår du ekko
-- **Skjermdeling**: hvert rom kan dele skjermen. Trykk «del skjermen» i venstre panel, eller skriv `/skjerm`, og velg kvalitet (skarp, balansert eller flytende) og skjerm. `/skjerm av` stopper, `/skjerm se <navn>` ser på, og `/skjerm lukk` lukker visningen. Du må være innlogget for å dele, og alle i rommet kan se på. Opptil 4 kan dele samtidig i et rom. Den som deler ser en stripe øverst med hvor mange som ser på, og en stoppknapp. Ser ingen på, fanges ingenting. Virker på Mac og Windows; på Linux kan du foreløpig bare se på andres skjerm. På Mac må appen få tilgang under Systeminnstillinger → Personvern og sikkerhet → Skjermopptak, og startes på nytt etterpå. Skjermdelingen er ikke ende-til-ende-kryptert
-- **Lyder**: 19 lydeffekter for meldinger, nevninger, DM-er, venneforespørsler, venner som logger på, innlogging, frakobling og tilkobling, tale inn og ut, demping, start og slutt på skjermdeling, knapper, spill og feil. Styr dem med `/lyd 0-100`, `/lyd av` eller `/lyd på`, eller «lyd på» nederst i vinduet. Standard er 70 %. Lydfilene er Kenney «Interface Sounds» (CC0) og er bygget inn i programmet
-- **Venner**: send og godta venneforespørsler, se hvem som er pålogget, og start en samtale med ett klikk
-- **Profilkort du designer selv**: banner tegnet med skyggetegn (solnedgang, hav, skog, neon, galakse, lava, is, natt, fersken, ren), animert ASCII-effekt (stjerner, bobler, snø, konfetti), egen aksentfarge, avatar, status og bio, eget bilde eller GIF som avatar og banner, animerte avatarrammer, navnestiler og to aksentfarger, med forhåndsvisning mens du redigerer
-- **Private rom og moderering**: `/privat` gjør rommet ditt usynlig for andre, og `/inviter` slipper folk inn. Den som lager et rom kan kaste ut og dempe der, og serverens administratorer kan utestenge kontoer. Alle kan blokkere hvem de vil. Høyreklikk på en person eller et rom for valgene
-- **Rask og lett**: tegner bare når noe skjer, og bruker rundt 0 % CPU når den står i ro, og 40–100 MB minne avhengig av hvor mange bilder som vises. Animasjoner hviler når vinduet er i bakgrunnen (Discord bruker gjerne flere hundre MB). Nettverket går i en egen tokio-tråd, så vinduet aldri venter på serveren
-- **Varsler fra systemet**: private meldinger, nevninger, svar og venneforespørsler gir varsel når du ikke ser på vinduet. På Mac kan du svare rett i varslet, og appen lever videre i bakgrunnen når du lukker vinduet (Cmd+Q avslutter). På Windows og Linux må vinduet være åpent eller minimert. Velg med `/varsler alle`, `nevninger` eller `av`
-- **Kobler til igjen av seg selv**, husker innloggingen (den samme som terminalklienten), og spretter i Docken ved nevninger og DM-er. Etter et brudd går appen tilbake til samme rom og samtale, og meldinger på skjermen blir stående mens den er frakoblet
+Kjør appen fra kildekoden, eller lag en Mac-app:
 
 ```bash
 cargo run -p rust-chat-app --release      # kjør appen
@@ -69,59 +69,55 @@ scripts/macos-app.sh --installer          # lag «Rust Chat.app» med ikon og le
 
 Vil du vise fram appen uten internett, kjør `scripts/demo.sh` (se [docs/DEMO.md](docs/DEMO.md)).
 
-## Det Discord tar betalt for
+### Taster
 
-| Discord Nitro | Her, for alle |
+På Mac er Ctrl erstattet med Cmd der det står Ctrl/Cmd.
+
+| Tast | Hva |
 |---|---|
-| Større filer | 200 MB per fil (kan endres på serveren) |
-| Egne og animerte emojier og klistremerker overalt | Ja, i alle rom og samtaler |
-| Meldinger på 4000 tegn | Ja |
-| Superreaksjoner | Ja (hold Shift) |
-| Lydtavle og inngangslyd | Ja |
-| Animert avatar, profilbanner og avatarrammer | Ja |
-| Profiltema med to farger, navnestiler, egen skriveindikator | Ja |
-| Fargetemaer og eget appikon | Ja |
-| Skarpere skjermdeling | Opptil 2560 × 1600, eller opptil 30 bilder i sekundet |
+| Ctrl/Cmd+K | Kommandopalett: rom (`#`), personer (`@`) eller handlinger (`>`) |
+| Ctrl/Cmd+, | Innstillinger |
+| Ctrl/Cmd+E | Emojier, klistremerker og lydtavle |
+| Ctrl/Cmd+P · Ctrl/Cmd+F | Din profil · venner |
+| Ctrl/Cmd+M | Demp mikrofonen i talen |
+| Alt+↑ / Alt+↓ (⌥ på Mac) | Forrige og neste rom |
+| Ctrl/Cmd+1–9 | Gå til rom nummer 1–9 |
+| Ctrl/Cmd+plus, minus, 0 | Større tekst, mindre tekst, vanlig tekst |
+| Ctrl/Cmd+↑ / ↓ | Bla i det du har sendt |
+| ↑ i tomt felt | Rediger siste melding |
+| Shift+Enter | Ny linje i meldingen |
+| Shift + klikk på en reaksjon | Superreaksjon |
+| Tab | Fullfør kommando, navn eller rom |
+| Esc | Lukk svar, vedlegg og vindu |
 
-Server boosts og partnertilbud (som spillabonnementer) finnes ikke: det første trengs ikke når ingenting er låst, og det andre er avtaler med andre selskaper.
+## Terminalklienten
 
-## Funksjoner
+`cargo run --bin client`, eller `rust-chat-client-*` fra Releases. Den har samme kommandoer som appen, og i tillegg:
 
-- **Venner og profilkort** (se over), også fra terminalen: `/venn kari`, `/profil kari`, `/banner galakse`
-- **Animert oppstart**: logoen tegnes inn med en fargeovergang, og fem temaer kan byttes med `/tema` (rust, synthwave, matrix, nord, sol)
-- **Rom**: `/join spill`, romliste i sidepanelet (klikk for å bytte), historikk per rom som lagres på disk
-- **@nevninger**: linjen lyser opp, terminalen piper og vinduets tittel viser antall uleste
-- **«skriver …»** med animerte prikker, `/me`, markdown (`**fet**`, `*kursiv*`, `` `kode` ``, lenker) og emoji-snarveier (`:fire:` → 🔥, `:rust:` → 🦀)
-- **Private meldinger** med `/msg`, og **ende-til-ende-krypterte** med `/emsg` (X25519 + ChaCha20-Poly1305: serveren ser bare chiffertekst)
-- **Faste brukere** med `/registrer` og `/logginn`: passord lagres som argon2id-hash, og klienten logger inn automatisk neste gang. Etter 5 feil passord på en konto må hvert nytt forsøk vente, og ventetiden dobles opp til 60 sekunder, også på tvers av tilkoblinger. `brukere.json` og `dm.jsonl` kan bare leses av eieren (0600, Mac og Linux)
-- **Lagrede DM-er**: samtaler mellom brukere overlever omstart, meldinger til noen som er logget av leveres ved innlogging, og uleste vises i sidepanelet (`/dm <navn>`)
-- **Spill**: tre på rad med piltastene (`/ttt kari`), terninger (`/roll 2d6`), myntkast og den magiske kula
-- **Felles tegnebrett** (`/tegn`): tegn med musa sammen med alle i rommet
-- **Bilder** (`/bilde katt.png`): blir fargede halvblokker i terminalen, også for `nc`-brukere
-- **Claude-bot**: skriv `@claude hva er en borrow checker?` og få svar rett i chatten
-- **Mus og tastatur**: rulling med musehjul og PgUp/PgDn, Tab fullfører kommandoer, navn og rom, pil opp henter forrige melding
-- **Robust**: spamgrense, begrenset linjelengde, gamle klienter (v0.1–v0.2) virker fortsatt
+- svar, reaksjoner, avstemninger, filer, søk og eldre meldinger, der du velger en melding med Ctrl+↑ eller klikk;
+- spill og tegnebrett med musa (`/ttt`, `/tegn`), og bilder som fargede blokker (`/bilde`);
+- fem temaer (`/tema rust|synthwave|matrix|nord|sol`) og en animert oppstart.
+
+Terminalklienten har ikke tale, skjermdeling, lydtavle eller redigeringsvindu for profilen (profilkommandoene som `/bio` og `/banner` virker). Skriv `/hjelp` for lista over kommandoer.
 
 ## Last ned (uten Rust)
 
 Ferdige programmer for Windows, Mac og Linux ligger under [Releases](https://github.com/evkir79/rust-chat/releases/latest). Skrivebordsappen heter `rust-chat-app-*` (på Mac også `Rust-Chat-macos-arm64.zip` med en ferdig `.app`), terminalklienten `rust-chat-client-*`.
 
-Du trenger ingen egen server: appen og terminalklienten kobler til den offentlige serveren automatisk. Bare start, lag en bruker og chat. Vil du heller bruke en server på egen maskin eller i eget nettverk, velg **lokal** eller **annen …** på innloggingen (eller skriv adressen i terminalklienten).
+Standard er den offentlige serveren. Vil du bruke en server du selv driver, eller en på eget nettverk, velg **lokal** eller **annen …** på innloggingen. I terminalklienten skriver du adressen direkte, f.eks. `rust-chat-client-windows-x64.exe 192.168.10.213` (porten 8080 legges til automatisk).
 
 ### Windows
 
 1. Last ned `rust-chat-client-windows-x64.exe`.
-2. Dobbeltklikk, og trykk Enter for å koble til den offentlige serveren. Vil du til en annen server, skriv adressen i stedet, f.eks. `192.168.10.213` (porten 8080 legges til automatisk).
+2. Dobbeltklikk, og trykk Enter for å koble til den offentlige serveren.
 
-Siden programmet ikke er signert, viser Windows en advarsel første gang. Det er normalt for en liten app som ikke er kjøpt kodesertifikat for — den er ikke farlig.
+Programmet er ikke signert, så Windows viser en advarsel første gang.
 
-- **«Windows beskyttet PC-en din» (SmartScreen):** trykk **Mer info**, og så **Kjør likevel**. Appen starter. Dette trenger du bare gjøre første gang.
-- **Får du ingen «Kjør likevel»-knapp?** Da har PC-en **Smart App Control** slått på, en strengere kontroll som blokkerer alle usignerte programmer helt. Du har tre valg:
-  - **Enklest:** be om Linux- eller Mac-versjonen i stedet, eller kjør Windows-versjonen gjennom [WSL](https://learn.microsoft.com/windows/wsl/) (Linux inni Windows) — der gjelder ikke Smart App Control.
-  - Eller slå Smart App Control av selv under **Windows-sikkerhet → App- og nettleserkontroll → Innstillinger for Smart App Control**. Merk at den ikke kan slås på igjen uten å installere Windows på nytt, så gjør dette bare hvis du vet hva du gjør.
-  - En signert versjon (via kodesignering eller Microsoft Store) er på veikartet og vil fjerne advarselen helt.
-
-Adressen kan også gis direkte: `rust-chat-client-windows-x64.exe 192.168.10.213`.
+- **«Windows beskyttet PC-en din» (SmartScreen):** trykk **Mer info**, og så **Kjør likevel**. Dette trenger du bare gjøre første gang.
+- **Får du ingen «Kjør likevel»-knapp?** Da har PC-en **Smart App Control** slått på, en strengere kontroll som blokkerer usignerte programmer. Du har tre valg:
+  - **Enklest:** be om Linux- eller Mac-versjonen i stedet, eller kjør Windows-versjonen gjennom [WSL](https://learn.microsoft.com/windows/wsl/) (Linux inni Windows).
+  - Eller slå Smart App Control av under **Windows-sikkerhet → App- og nettleserkontroll → Innstillinger for Smart App Control**. Den kan ikke slås på igjen uten å installere Windows på nytt, så gjør dette bare hvis du vet hva du gjør.
+  - En signert versjon er på veikartet.
 
 ### Mac
 
@@ -151,15 +147,19 @@ Du kan også koble til med `nc localhost 8080`. Serverens adresse endres med `CH
 
 ## TCP og UDP (QUIC)
 
-Serveren lytter på både **TCP** og **UDP** på samme port. Over UDP brukes [QUIC](https://en.wikipedia.org/wiki/QUIC) (via [quinn](https://github.com/quinn-rs/quinn)), som gir det samme som TCP (alle meldinger kommer fram, i riktig rekkefølge) og alltid er kryptert med TLS 1.3.
+Serveren lytter på både **TCP** og **UDP** på samme port. Over UDP brukes [QUIC](https://en.wikipedia.org/wiki/QUIC) (via [quinn](https://github.com/quinn-rs/quinn)), som gir det samme som TCP (meldingene kommer fram i riktig rekkefølge) og alltid er kryptert med TLS 1.3.
 
-Klienten prøver TCP først og faller tilbake til UDP. Skriv `udp://` eller `tcp://` foran adressen for å velge selv.
+Klienten prøver TCP først og faller tilbake til UDP. Skriv `udp://` eller `tcp://` foran adressen for å velge selv. Det gjør at chatten virker gjennom tunneler som bare slipper gjennom UDP, for eksempel en [playit.gg](https://playit.gg)-tunnel: lag en UDP-tunnel til port 8080, og gi andre adressen du får.
 
-Det gjør at chatten virker gjennom tunneler som bare slipper gjennom UDP, for eksempel en gratis [playit.gg](https://playit.gg)-tunnel: lag en UDP-tunnel til port 8080, og gi andre adressen du får (f.eks. `noe.gl.at.ply.gg:12345`).
+Sertifikatet er selvsignert og lagres i `server-identitet.pem`. Klienten husker fingeravtrykket første gang den kobler til over QUIC, og nekter å koble til hvis det endrer seg senere (som SSH). Har du byttet server selv, trykk «stol på den nye serveren» i appen, eller start terminalklienten med `--stol-paa-ny-server`. Vanlig TCP har ingen slik sjekk.
 
-Sertifikatet er selvsignert og lagres i `server-identitet.pem`. Klienten husker fingeravtrykket første gang den kobler til over QUIC, og nekter å koble til hvis det endrer seg senere (som SSH). Har du byttet server selv, trykk «stol på den nye serveren» i appen, eller start terminalklienten med `--stol-paa-ny-server`. Ta vare på filen når du flytter serveren. Vanlig TCP har ingen slik sjekk.
+## Prøve og endre koden
 
-## Innstillinger for serveren
+`scripts/test.sh` åpner den nyeste koden i et eget testvindu, merket TEST, med en egen testserver og eksempelbrukere. Lagrer du en endring, bygges og åpnes appen på nytt. [docs/ENDRE.md](docs/ENDRE.md) viser hvor du endrer hva.
+
+## Drift av serveren
+
+Serveren er én prosess, `rust-chat-server`, som styres med miljøvariabler. Oppsett på en leid Linux-maskin med systemd, og flytting av data fra en eksisterende server, står i [docs/SERVER.md](docs/SERVER.md).
 
 | Variabel | Standard | Hva |
 |---|---|---|
@@ -169,55 +169,23 @@ Sertifikatet er selvsignert og lagres i `server-identitet.pem`. Klienten husker 
 | `CHAT_FILES` | `chat-filer` | Mappen med opplastede filer (høyst 5 GB til sammen, 1 GB per konto) |
 | `CHAT_MAX_FILE_MB` | `200` | Største fil |
 | `CHAT_IDENTITY` | `server-identitet.pem` | Serverens nøkkel |
-| `CHAT_ADMINS` | ingen | Administratorer, med komma mellom. Registrer navnene før du setter dem opp her |
+| `CHAT_BACKUP` | `sikkerhetskopi` ved siden av `brukere.json` | Mappen for sikkerhetskopier. `av` slår dem av |
+| `CHAT_MAX_CONNECTIONS`, `CHAT_MAX_PER_IP` | `2000`, `64` | Tak på samtidige tilkoblinger, i alt og per adresse (`0` per adresse: ingen grense) |
+| `CHAT_ADMINS` | ingen | Administratorer, med komma mellom. Navnene må være registrert før serveren starter |
+| `ANTHROPIC_API_KEY`, `CLAUDE_MODEL` | ingen, `claude-opus-5-5` | Claude-boten (se under) |
 
-## Ny versjon
+Ctrl+C og SIGTERM sier fra til klientene, skriver ferdig til disk og avslutter. `/serverinfo` viser oppetid, tilkoblede, plass brukt av filer og siste sikkerhetskopi, og kan bare brukes av administratorer.
 
-Push en tag, så bygger GitHub Actions alle filene og lager en release:
+### Sikkerhetskopi
+
+Serveren tar én kopi per dag av kontoer, meldinger, rom, filer og serverens nøkkel, og beholder de 7 siste. Mappen for hver dag heter etter datoen. Slik henter du tilbake en dag (stopp serveren først, og bytt ut datoen):
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+cp -R sikkerhetskopi/2026-12-22/. .
 ```
 
-## Kommandoer
-
-| Kommando | Hva den gjør |
-|---|---|
-| `/nick <navn>` | Bytter brukernavn (1–16 tegn, unikt) |
-| `/farge <farge>` | Bytter profilfarge: rød, oransje, gul, grønn, cyan, blå, lilla, rosa |
-| `/join <rom>`, `/rom` | Bytter rom, viser romlista |
-| `/liste` | Viser hvem som er i rommet |
-| `/tale`, `/tale av` | Blir med i eller forlater talekanalen i rommet (i appen) |
-| `/skjerm`, `/skjerm av` | Velger skjerm og deler den i rommet, eller stopper delingen (i appen) |
-| `/skjerm se <navn>`, `/skjerm lukk` | Ser på en annens delte skjerm, eller lukker visningen (i appen) |
-| `/lyd 0-100`, `/lyd av`, `/lyd på` | Lydstyrke på lydeffektene, eller av og på (i appen). Standard er 70 |
-| `/msg <navn> <tekst>` | Privat melding (lagres hvis dere begge har bruker) |
-| `/registrer <navn> <passord>` | Lag en fast bruker |
-| `/logginn <navn> <passord>` | Logg inn (klienten husker det) |
-| `/loggut` | Logg ut og glem innloggingen |
-| `/dm [navn]` | Vis samtalene dine, eller åpne én (Esc lukker) |
-| `/venn [navn]` | Vis vennene dine, eller send/godta en venneforespørsel |
-| `/uvenn <navn>` | Fjern en venn, avslå eller angre en forespørsel |
-| `/profil [navn]` | Vis et profilkort |
-| `/status`, `/bio`, `/avatar` | Status, «om meg» og avatar-emoji på profilkortet (tom verdi nullstiller) |
-| `/banner <design>`, `/effekt <effekt>`, `/aksent <#hex>` | Design på profilkortet |
-| `/emsg <navn> <tekst>` | Ende-til-ende-kryptert privat melding (terminalklienten) |
-| `/nøkkel` | Viser fingeravtrykk av krypteringsnøklene, så dere kan sjekke dem |
-| `/me <handling>` | `✦ even danser` |
-| `/roll [2d6]`, `/flip`, `/8ball <spørsmål>` | Terninger, myntkast og den magiske kula |
-| `/ttt <navn>`, `/ttt <1-9>`, `/ttt slutt` | Tre på rad (eller piltaster + Enter i klienten) |
-| `/tegn`, `/tøm` | Åpner og tømmer tegnebrettet |
-| `/bilde [fil]`, `/fil [fil]` | Deler en fil (i appen; uten sti åpnes filvelgeren). I terminalen: et bilde |
-| `/søk <tekst>`, `/festet` | Søker i rommet, viser festede meldinger |
-| `/avstemning <spørsmål \| valg \| valg>` | Lager en avstemning |
-| `/emne <tekst>`, `/privat`, `/inviter <navn>`, `/fjern <navn>`, `/slettrom` | Styrer rommet ditt |
-| `/kast <navn>`, `/stum <navn> <min>`, `/utesteng <navn>`, `/opphev <navn>` | Moderering |
-| `/blokker <navn>`, `/opphevblokk <navn>` | Skjuler meldinger fra noen |
-| `/lydtavle [lyd]`, `/inngangslyd <lyd>` | Spiller en lyd i talekanalen, velger lyden når du går inn |
-| `/ramme`, `/navnestil`, `/skrivestil`, `/aksent2` | Mer pynt på profilen |
-| `/tema <navn>` | Bytter fargetema |
-| `@claude …` | Spør Claude-boten |
-| `/hjelp`, `/avslutt` | Hjelp og avslutt |
+- Standardmappen ligger på samme disk som serveren. Den hjelper mot feil og sletting, men ikke hvis disken ryker. Sett `CHAT_BACKUP` til en annen disk for det.
+- Kopien inneholder serverens hemmelige nøkkel og private meldinger, så ikke legg den et sted andre kan lese.
 
 ## Claude-boten
 
@@ -227,68 +195,107 @@ Start serveren med en API-nøkkel fra [Claude Console](https://platform.claude.c
 ANTHROPIC_API_KEY=... cargo run
 ```
 
-Boten bruker `claude-opus-5-5` (kan endres med `CLAUDE_MODEL`), ser de 30 siste meldingene i rommet og svarer én person om gangen. Den bruker API-ets `fallbacks`, så en forespørsel som avvises av en sikkerhetsregel prøves på en annen modell. Uten nøkkel er boten av. NB: nevnes `@claude` i et privat rom, sendes de siste meldingene der også til Claude API-et.
+Boten bruker `claude-opus-5-5` som standard (kan endres med `CLAUDE_MODEL`) og ser de 30 siste hendelsene i rommet. Den bruker API-ets `fallbacks`, så en forespørsel som avvises av en sikkerhetsregel prøves på en annen modell. Uten nøkkel er boten av. Nevnes `@claude` i et privat rom, sendes de siste meldingene der også til Claude API-et.
 
-## Lasttest
+## Kommandoer
 
-```bash
-ulimit -n 10000
-cargo run --release --bin loadtest -- 1000 10
-```
+Skriv `/` i appen eller terminalen for å se forslagene. Hele lista vises med `/hjelp`.
 
-Resultat på en MacBook Air (klienter og server i samme prosess):
+| Kommando | Hva den gjør |
+|---|---|
+| `/nick <navn>` | Bytter brukernavn (1–16 tegn: bokstaver, tall, `-` og `_`, unikt) |
+| `/farge <farge>` | Bytter profilfarge: rød, oransje, gul, grønn, cyan, blå, lilla, rosa |
+| `/join <rom>`, `/rom` | Bytter rom (lager det hvis det mangler), eller viser romlista |
+| `/liste` | Viser hvem som er i rommet |
+| `/tale`, `/tale av` | Blir med i eller forlater talekanalen i rommet (i appen) |
+| `/skjerm`, `/skjerm av` | Velger skjerm og deler den i rommet, eller stopper (i appen) |
+| `/skjerm se <navn>`, `/skjerm lukk` | Ser på en annens delte skjerm, eller lukker visningen (i appen) |
+| `/lyd 0-100`, `/lyd av`, `/lyd på` | Lydstyrke på lydeffektene, eller av og på (i appen) |
+| `/varsler alle`, `nevninger`, `av` | Når appen gir varsel fra systemet (i appen) |
+| `/oppdatering`, `/oppdatering av` | Sjekker etter ny versjon nå, eller slår av den automatiske sjekken (i appen) |
+| `/innstillinger`, `/emojier`, `/ikon <farge>`, `/crt`, `/demp`, `/fosfor <farge>` | Innstillinger, emojivelgeren, appikon, skannlinjer, mikrofon og fosforfarge (i appen) |
+| `/msg <navn> <tekst>` | Privat melding (lagres hvis dere begge har bruker) |
+| `/emsg <navn> <tekst>` | Ende-til-ende-kryptert privat melding |
+| `/nøkkel` | Viser fingeravtrykk av krypteringsnøklene, så dere kan sjekke dem |
+| `/registrer <navn> <passord>` | Lag en fast bruker |
+| `/logginn <navn> <passord>` | Logg inn (klienten husker det) |
+| `/loggut` | Logg ut og glem innloggingen |
+| `/dm [navn]` | Vis samtalene dine, eller åpne én |
+| `/venn [navn]` | Vis vennene dine, eller send/godta en venneforespørsel |
+| `/uvenn <navn>` | Fjern en venn, avslå eller angre en forespørsel |
+| `/blokker <navn>`, `/opphevblokk <navn>` | Skjuler meldinger fra noen, og opphever det |
+| `/profil [navn]` | Vis et profilkort |
+| `/status`, `/bio`, `/avatar` | Status, «om meg» og avatar-emoji på profilkortet (tom verdi nullstiller) |
+| `/banner <design>`, `/effekt <effekt>`, `/aksent <#hex>` | Design på profilkortet |
+| `/ramme`, `/navnestil`, `/skrivestil`, `/aksent2` | Mer pynt på profilen |
+| `/me <handling>` | `✦ even danser` |
+| `/roll [2d6]`, `/flip`, `/8ball <spørsmål>` | Terninger, myntkast og den magiske kula |
+| `/ttt <navn>`, `/ttt <1-9>`, `/ttt slutt` | Tre på rad (eller piltaster og Enter i terminalen) |
+| `/tegn`, `/tøm` | Åpner og tømmer tegnebrettet |
+| `/bilde [fil]`, `/fil [fil]` | Deler en fil. Uten sti åpnes filvelgeren (i appen). I terminalen viser `/bilde` bildet, og `/fil` sender det |
+| `/søk <tekst>`, `/festet` | Søker i rommet, og viser festede meldinger |
+| `/avstemning <spørsmål \| valg \| valg>` | Lager en avstemning |
+| `/emne <tekst>`, `/privat`, `/inviter <navn>`, `/fjern <navn>`, `/slettrom` | Styrer rommet ditt |
+| `/rominfo`, `/moderator <navn> [av]`, `/romstum <navn> <min>` | Ser og styrer rommet: moderatorer, og demping i rommet |
+| `/invitasjon ny [timer] [bruk]`, `/invitasjon trekk <nr>`, `/kode <kode>` | Invitasjonskoder til private rom |
+| `/kast <navn>`, `/stum <navn> <min>`, `/utesteng <navn>`, `/opphev <navn>`, `/serverinfo` | Administratorer: moderering og serverinfo |
+| `/lydtavle [lyd]`, `/inngangslyd <lyd>` | Spiller en lyd i talekanalen, eller velger lyden når du går inn |
+| `/tema <navn>` | Bytter farger (i terminalen: fem temaer; i appen: fosforfarge) |
+| `@claude …` | Spør Claude-boten |
+| `/hjelp`, `/avslutt` | Hjelp og avslutt |
 
-| Klienter | Leveringer | Leveringer/s | Median | p99 |
-|---|---|---|---|---|
-| 300 | 897 000 | 223 000 | 3,4 ms | 9,4 ms |
-| 500 | 2 495 000 | 615 000 | 13 ms | 21 ms |
-| 1000 | 9 990 000 | 638 000 | 14 ms | 68 ms |
+Svar, redigering, sletting, festing og reaksjoner gjør du med musa på meldingen. I terminalklienten velger du meldingen med Ctrl+↑ først.
 
-To optimaliseringer gjorde dette mulig. Uten dem stoppet det ved rundt 220 000 leveringer i sekundet, og ventetiden gikk opp i flere sekunder:
-1. Hver klient husker selv hvilket rom den er i. Da slipper serveren å ta en global lås for hver hendelse og hver mottaker.
-2. Hendelser som allerede venter, skrives samlet i én systemkall i stedet for ett per melding.
+## Test og bygging
 
-## Test
+Prosjektet er en Cargo-workspace med rotpakken (server, delt bibliotek, terminalklient, lasttest og demo) og `app/` (skrivebordsappen). Serveren skal ikke trekke inn GUI-avhengigheter, derfor er appen egen pakke.
 
 ```bash
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
 ```
 
-## Arkitektur
+- **Tester**: enhetstester i modulene, integrasjonstester i `tests/` (TCP, QUIC og JSON-protokollen mot en ekte server i prosessen), og forløpstester som kjører hele appen uten vindu mot en ekte server og trykker taster (`app/src/app/forlop.rs`). Appen kan også ta skjermbilder av seg selv med `RUST_CHAT_SHOT`. Målinger av ytelse og CPU er merket `#[ignore]` og kjøres eksplisitt.
+- **CI** (GitHub Actions): fmt og clippy med `-D warnings` på Linux, og tester på Linux, Windows og Mac. En tag `v*` bygger programmene for Windows, Mac (arm64) og Linux, og lager en release.
+- **Avhengigheter**: tokio, quinn, rustls med `ring` (ikke `aws-lc-rs`, som krever CMake og NASM på Windows), argon2id, serde, egui/eframe, cpal (lyd), nnnoiseless (RNNoise i ren Rust), xcap (skjermfangst, bare Mac og Windows) og ratatui.
+- **Lasttest**: `ulimit -n 10000` og `cargo run --release --bin loadtest -- 1000 10`. Med 1000 klienter ga den 638 000 leveringer per sekund, målt tidligere og ikke gjort om for denne versjonen.
+- **Ytelse i serveren**: hver klient husker selv rommet den er i, så serveren ikke trenger en global lås for hver hendelse, og ventende hendelser skrives samlet i ett systemkall.
 
-- `src/hub.rs`: `Hub` er midtpunktet. All tilstand (brukere, rom, historikk, spill, tegnebrett) ligger bak én `Mutex`, og alle hendelser går gjennom én `tokio::sync::broadcast`-kanal merket med mål (alle, et rom eller én bruker). Hver tilkobling får en `Client` som tolker kommandoer og plukker ut hendelsene som gjelder den.
-- `src/protocol.rs`: `Event`, serialisert som JSON med serde (`{"t":"chat",...}`).
-- `src/session.rs`: én økt, generisk over `AsyncRead`/`AsyncWrite`, så samme kode brukes for TCP og QUIC. Tre moduser: ren tekst for `nc` (ANSI-farger, spillbrett og bilder), JSON for terminalklienten og den gamle tabulatorprotokollen. Spamgrense og samlet skriving.
-- `src/hub/messages.rs` og `src/hub/community.rs`: svar, reaksjoner, søk og avstemninger, og rom, moderering, filer og emojier.
-- `src/files.rs`: filoverføring. Hver fil går på sin egen tilkobling med en engangsbillett, så chatten aldri venter på den.
-- `src/shared.rs`: rom, emojier, klistremerker og lyder, lagret i `felles.json`.
-- `src/history.rs`: historikk på disk som JSON-linjer, komprimert ved oppstart.
-- `src/games.rs`, `src/e2e.rs`, `src/bot.rs`: spill, kryptering og Claude-boten.
-- `src/tcp.rs` og `src/quic.rs`: transportene (QUIC med quinn og rustls/ring).
-- `src/voice.rs`: lydkodeken til talechatten, IMA-ADPCM i ren Rust. 20 ms lyd i 16 kHz blir 164 byte, omtrent 11 KB/s per person som snakker, lite nok for en gratis UDP-tunnel. Serveren videresender lyden (`/v`) bare til dem i talekanalen, i en egen `broadcast`-kanal, så en treg klient mister litt lyd i stedet for chatmeldinger.
-- `src/screen.rs`: skjermdeling. Skjermen skaleres ned og deles i ruter på 64 px. Bare endrede ruter sendes, som JPEG på linjen `/s <w> <h> <x> <y> <base64>`. Balansert kvalitet bruker omtrent 450 kB/s i toppen, skarp 1,4 MB/s og flytende 2 MB/s. Serveren sender dem på en egen broadcast-kanal (`screen_tx`), så en treg seer mister ruter og aldri chat. I appen går chat og tale foran skjermbildene i en egen skriveoppgave.
-- `src/accounts.rs`: kontoer (argon2id), innloggingsnøkler, lagrede DM-er, venner og profilkort, lagret som JSON.
-- `src/net.rs` og `src/config.rs`: tilkobling (TCP, så QUIC) og lagret innlogging, delt mellom appen og terminalklienten.
-- `app/`: skrivebordsappen, en egen pakke i workspacet så serveren slipper GUI-avhengighetene. `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer, `state.rs` bygger tilstanden fra hendelsene, `theme.rs` har fosforpalettene, rammene og CRT-laget, `app.rs` tegner vinduet og kommandopaletten, `card.rs` tegner profilkort med bannere av skyggetegn og ASCII-effekter, `voice.rs` mikrofon og høyttaler med `cpal` (omregning til 16 kHz, stemmesperre, en buffer per taler på 60–300 ms som blandes), `screen.rs` skjermdeling, `sound.rs` lydeffektene, `messages.rs` loggen med skrivemaskineffekt `app/social.rs` svar, velgeren, søk og deling, `media.rs` henting og visning av filer og animerte bilder, og `icon.rs` appikonet (piksel for piksel, ingen bildefiler).
-- `src/bin/client/`: terminalklienten. `app.rs` holder tilstanden, `ui.rs` tegner, `markup.rs` tar seg av markdown, emoji og linjebryting, `theme.rs` har temaene, og `main.rs` kobler til og kjører hendelsesløkka (nettverk, tastatur og mus, animasjonstikk).
-- `src/bin/loadtest.rs`: lasttesten.
+### Arkitektur
+
+- `src/hub.rs`: `Hub` er midtpunktet. All tilstand (brukere, rom, historikk, spill, tegnebrett) ligger bak én `Mutex`. Alle hendelser går gjennom én `broadcast`-kanal merket med mål (alle, et rom eller én bruker). Hver tilkobling får en `Client` som tolker kommandoer og plukker ut hendelsene som gjelder den.
+- `src/hub/`: `messages.rs` (svar, reaksjoner, søk, avstemninger), `community.rs` (filer, emojier, moderering), `rooms.rs` (romstyring og invitasjonskoder), `unread.rs` (uleste per rom), `server.rs` (nedstengning og `/serverinfo`).
+- `src/session.rs`: én økt, generisk over `AsyncRead`/`AsyncWrite`, så samme kode brukes for TCP og QUIC. Tre moduser: ren tekst for `nc`, JSON for terminalklienten og den gamle tabulatorprotokollen. Spamgrense og samlet skriving.
+- `src/protocol.rs`: `Event`, serialisert som JSON med serde (`{"t":"chat",...}`). Nye felter har `#[serde(default)]`, så gamle klienter virker.
+- `src/accounts.rs`: kontoer med argon2id, innloggingsnøkler, lagrede DM-er, venner og profilkort.
+- `src/files.rs`, `src/shared.rs`, `src/history.rs`, `src/backup.rs`, `src/limits.rs`: filer med engangsbilletter på egen tilkobling, delte rom og emojier, historikk som JSON-linjer, daglig sikkerhetskopi, og tak på tilkoblinger.
+- `src/voice.rs`: lydkodeken til talechatten, IMA-ADPCM i ren Rust, 16 kHz og 20 ms per pakke. Lyden går i en egen `broadcast`-kanal, bare til dem i talekanalen, så en treg klient mister lyd i stedet for chatmeldinger.
+- `src/screen.rs`: skjermdeling. Skjermen skaleres ned og deles i ruter på 64 px. Bare endrede ruter sendes, som JPEG. Egen `broadcast`-kanal, så en treg seer mister ruter og aldri chat.
+- `src/net.rs`, `src/config.rs`, `src/update.rs`: tilkobling (TCP, så QUIC), lagret innlogging og sjekk av ny versjon, delt mellom appen og terminalklienten.
+- `src/games.rs`, `src/e2e.rs`, `src/bot.rs`: spill, kryptering (X25519 og ChaCha20-Poly1305) og Claude-boten.
+- `app/src/`: `net.rs` kjører nettverket i en tokio-tråd og vekker vinduet bare når noe skjer. `state.rs` bygger tilstanden fra hendelsene. `app.rs` og `app/` tegner vinduet (rom, chat, innstillinger, kommandopalett, skjermdeling og tale). `voice.rs` og `voice/` har lydtråden, støydemping og ekkodemping. `screen.rs`, `sound.rs`, `media.rs`, `memo.rs` og `varsel.rs` gir skjermdeling, lydeffekter, bilder, talemeldinger og systemvarsler. `theme.rs`, `card.rs` og `messages.rs` tegner utseendet.
+- `src/bin/client/`: terminalklienten (ratatui). `src/bin/loadtest.rs` er lasttesten, og `src/bin/demo.rs` er demoserveren.
+
+## Hva som ikke er prøvd ennå
+
+- **Ekkodemping med ekte lyd.** Den er bare testet på syntetisk lyd og i testmodus (`RUST_CHAT_VOICE_TEST`). Den er av som standard til den er prøvd med en ekte mikrofon og høyttaler.
+- **Docker og serverguiden.** `Dockerfile` og oppsettet i [docs/SERVER.md](docs/SERVER.md) er skrevet, men ikke bygget eller kjørt på en ekte Linux-maskin.
+- **Windows og Linux.** Kode bak `#[cfg]` for disse systemene bygges bare i CI, ikke på utviklermaskinen.
+- Mobil finnes ikke. Kameravideo finnes ikke. Linux kan ikke dele skjerm.
 
 ## Veikart
 
-- [x] TCP-chat, terminalklient med logo, navn og farger
-- [x] QUIC over UDP ved siden av TCP
-- [x] Rom, historikk på disk, private og krypterte meldinger
+- [x] Chat med rom, historikk på disk, private og krypterte meldinger
 - [x] Spill, tegnebrett, bilder, temaer og animert oppstart
-- [x] Claude-bot
-- [x] Spamgrense og lasttest med 1000 klienter
-- [x] Innlogging med passord (`argon2`) og lagrede DM-er
-- [x] Skrivebordsapp med venner og egne profilkort
-- [x] Eget visuelt uttrykk i appen («terminal-noir») med kommandopalett
-- [x] Talechat i hvert rom
-- [x] Skjermdeling i hvert rom
-- [x] Lydeffekter for meldinger, tale, skjermdeling og knapper
-- [x] Vern mot gjetting av passord (ventetid etter feil innlogging)
+- [x] Claude-bot, spamgrense og lasttest med 1000 klienter
+- [x] Passordinnlogging (argon2id), lagrede DM-er og ventetid etter feil passord
+- [x] Skrivebordsapp med venner, profilkort og «terminal-noir»
+- [x] Talechat, skjermdeling og lydeffekter
 - [x] Svar, reaksjoner, filer, egne emojier, klistremerker, lydtavle og private rom
+- [x] Uleste per rom, romstyring, moderatorer og invitasjonskoder
 - [x] Klienten husker serverens identitet
+- [x] Ryddig nedstengning, tilkoblingsgrenser, daglig sikkerhetskopi
+- [ ] Docker og serverguiden prøvd på en ekte Linux-maskin
+- [ ] Signert app for Windows og Mac
 - [ ] SSH-tilgang (`ssh chat.example.no`) uten nedlasting
-- [ ] Graceful shutdown, Docker

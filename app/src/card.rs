@@ -773,6 +773,7 @@ pub fn draw_avatar_with(
     let moving = animate && frame_animates(frame);
     let t = moving.then(|| (painter.ctx().input(|i| i.time) % 3600.0) as f32);
     draw_frame(painter, rect, frame, accent, t);
+    let moving = moving && focused(painter.ctx());
     if moving {
         painter.ctx().request_repaint_after(FRAME_GAP);
     }
@@ -783,6 +784,12 @@ pub fn draw_avatar_with(
         painter.rect_filled(dot, 1, if online { c.ok } else { c.faint });
     }
     moving
+}
+
+/// Står vinduet i bakgrunnen, hviler animasjonene (som animerte bilder), så
+/// appen ikke bruker strøm: de flytter seg bare når noe annet tegner på nytt.
+fn focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused)
 }
 
 /// Avatar som klikkbar widget. Rammen beveger seg mens musa er over.
@@ -808,7 +815,7 @@ pub fn frame_tile(
     selected: bool,
 ) -> egui::Response {
     let c = p();
-    let (rect, resp) = ui.allocate_exact_size(vec2(58.0, 66.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(54.0, 66.0), Sense::click());
     if selected {
         ui.painter().rect_filled(rect, 2, c.select);
         ui.painter().rect_stroke(
@@ -846,7 +853,7 @@ pub fn name_tile(
     selected: bool,
 ) -> egui::Response {
     let c = p();
-    let (rect, resp) = ui.allocate_exact_size(vec2(112.0, 44.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(77.0, 44.0), Sense::click());
     if selected {
         ui.painter().rect_filled(rect, 2, c.select);
         ui.painter().rect_stroke(
@@ -884,7 +891,7 @@ pub fn name_tile(
         15.0,
         t,
     );
-    if moving {
+    if moving && focused(ui.ctx()) {
         ui.ctx().request_repaint_after(FRAME_GAP);
     }
     ui.painter().text(
@@ -897,7 +904,8 @@ pub fn name_tile(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Hele profilkortet, som en «mappe» i terminalen. Returnerer `true` hvis det animeres.
+/// Hele profilkortet, som en «mappe» i terminalen. Returnerer `true` hvis det
+/// trenger nye bilder.
 pub fn draw_card(ui: &mut egui::Ui, info: &CardInfo, width: f32) -> bool {
     let c = p();
     let accent = info.accent();
@@ -1025,5 +1033,36 @@ pub fn draw_card(ui: &mut egui::Ui, info: &CardInfo, width: f32) -> bool {
     ui.painter().rect_filled(tr, 0, c.bg);
     ui.painter().galley(tr.min, galley, accent);
     ui.allocate_rect(rect, Sense::hover());
-    animating
+    animating && focused(ui.ctx())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animations_rest_in_the_background() {
+        let ctx = egui::Context::default();
+        theme::fonts(&ctx);
+        let info = CardInfo {
+            card: Card {
+                effect: "snø".into(),
+                frame: "ild".into(),
+                ..Default::default()
+            },
+            ..CardInfo::guest("Kari", "cyan")
+        };
+        for focused in [true, false] {
+            let mut asks = false;
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    focused,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| asks = draw_card(ui, &info, 300.0));
+                out.textures_delta.clear();
+            }
+            assert_eq!(asks, focused);
+        }
+    }
 }

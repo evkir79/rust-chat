@@ -38,12 +38,38 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 }
 
 /// Sender livstegn jevnlig, så tunneler og rutere ikke glemmer forbindelsen.
-fn transport() -> Arc<TransportConfig> {
+fn transport() -> TransportConfig {
     let mut t = TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(5)));
     t.max_idle_timeout(Some(
         Duration::from_secs(30).try_into().expect("gyldig tid"),
     ));
+    t
+}
+
+/// Minste og største mengde som får ligge på vei eller vente i sendebufferet.
+const WINDOW: (u64, u64) = (32 * 1024, 8 * 1024 * 1024);
+
+/// Holder sendekøen kort, så tale og chat ikke blir liggende bak en haug med
+/// skjermbiter på en treg linje. Uten dette tar quinn imot opptil et megabyte
+/// før skrivingen må vente. Vinduet følger det linjen faktisk tåler (litt over
+/// metningsvinduet), så en rask linje ikke bremses. Blir aldri ferdig: kjøres
+/// ved siden av tilkoblingen og slippes sammen med den.
+pub async fn keep_queue_short(connection: Connection) {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tick.tick().await;
+        let cwnd = connection.stats().path.cwnd;
+        let window = cwnd.saturating_add(cwnd / 4).saturating_add(16 * 1024);
+        connection.set_send_window(window.clamp(WINDOW.0, WINDOW.1));
+    }
+}
+
+/// Klienten åpner én strøm. Flere ville bare la den binde opp minne hos oss.
+fn server_transport() -> Arc<TransportConfig> {
+    let mut t = transport();
+    t.max_concurrent_bidi_streams(1u8.into());
+    t.max_concurrent_uni_streams(0u8.into());
     Arc::new(t)
 }
 
@@ -63,7 +89,7 @@ fn endpoint_for(
     let mut config = ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));
-    config.transport_config(transport());
+    config.transport_config(server_transport());
     Endpoint::server(config, addr).context("kunne ikke åpne UDP-porten")
 }
 
@@ -184,26 +210,53 @@ pub struct Peer {
     pub stable: bool,
 }
 
-/// Tar imot QUIC-tilkoblinger for alltid og starter én oppgave per klient.
+/// Så lenge har klienten på seg til å åpne strømmen etter håndtrykket.
+const OPEN_STREAM: Duration = Duration::from_secs(10);
+
+/// Tar imot QUIC-tilkoblinger til serveren stoppes og starter én oppgave per klient.
 pub async fn run(endpoint: Endpoint, hub: Hub) -> anyhow::Result<()> {
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            _ = hub.stopped() => return Ok(()),
+        };
+        let Some(incoming) = incoming else {
+            return Ok(());
+        };
+        // Be avsenderen bevise at adressen er ekte før den får en plass.
+        // Lokalt (også via en tunnel som playit) er adressen alltid ekte, og en
+        // ekstra runde gir ingenting.
+        let local = incoming.remote_address().ip().to_canonical().is_loopback();
+        if !local && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let Some(permit) = hub.gate().enter(incoming.remote_address().ip()) else {
+            incoming.refuse();
+            continue;
+        };
         let hub = hub.clone();
         tokio::spawn(async move {
             let addr = incoming.remote_address();
             let result = async {
                 let conn = incoming.await?;
                 crate::log(format_args!("[+] udp  {addr} koblet til"));
-                let (send, recv) = conn.accept_bi().await?;
-                session::serve(recv, send, hub).await
+                let (send, recv) = tokio::time::timeout(OPEN_STREAM, conn.accept_bi())
+                    .await
+                    .context("åpnet ingen strøm")??;
+                tokio::select! {
+                    done = session::serve(recv, send, hub) => done,
+                    () = keep_queue_short(conn.clone()) => Ok(()),
+                }
             }
             .await;
             if let Err(e) = result {
                 crate::log(format_args!("[!] udp  {addr}: {e}"));
             }
             crate::log(format_args!("[-] udp  {addr} koblet fra"));
+            drop(permit);
         });
     }
-    Ok(())
 }
 
 /// En åpen QUIC-forbindelse fra klientsiden. Endepunktet og forbindelsen
@@ -234,7 +287,7 @@ pub async fn connect_with(
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider())))
         .with_no_client_auth();
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(Arc::new(transport()));
 
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse()?

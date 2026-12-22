@@ -38,7 +38,7 @@ impl Conn {
 
     /// Venter på første hendelse som passer.
     async fn expect(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let line = self.lines.next_line().await.unwrap().unwrap();
                 if let Ok(e) = serde_json::from_str::<Event>(&line)

@@ -1,5 +1,6 @@
 //! Tilstanden til klienten, og tolking av hendelsene serveren sender.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -7,18 +8,24 @@ use chrono::{Local, TimeZone};
 use ratatui::style::Color;
 use rust_chat::e2e::{self, Identity};
 use rust_chat::protocol::{
-    CANVAS_H, CANVAS_W, Conversation, Event, Friend, RoomInfo, Ttt, decode_image,
+    CANVAS_H, CANVAS_W, Conversation, Event, Extra, Friend, RoomInfo, Ttt, decode_image,
 };
 use rust_chat::{Profile, color_rgb};
 
 use crate::markup;
+use crate::select::{Draft, Selection};
 use crate::theme::Theme;
+use crate::transfer::Transfers;
 
 /// Hvor lenge «skriver …» vises etter siste tastetrykk hos den andre.
 pub const TYPING_SHOWN: Duration = Duration::from_secs(4);
 /// Hvor lenge oppstartsanimasjonen varer.
 pub const INTRO: Duration = Duration::from_millis(1800);
 const MAX_ENTRIES: usize = 500;
+/// Så langt kan loggen vokse når man blar bakover.
+const MAX_OLDER: usize = 3000;
+/// Så mange meldinger sender serveren når man kommer inn i et rom.
+const PAGE: usize = 100;
 
 /// Én ting i chatloggen.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +36,7 @@ pub enum Entry {
         text: String,
         mine: bool,
         mention: bool,
+        extra: Box<Extra>,
     },
     Action {
         time: String,
@@ -42,6 +50,7 @@ pub enum Entry {
         text: String,
         mine: bool,
         encrypted: bool,
+        extra: Box<Extra>,
     },
     System {
         time: String,
@@ -54,6 +63,28 @@ pub enum Entry {
         h: u16,
         pixels: Vec<[u8; 3]>,
     },
+}
+
+impl Entry {
+    /// Det meldingen har utenom teksten, hvis det er en melding man kan gjøre noe med.
+    pub fn extra(&self) -> Option<&Extra> {
+        match self {
+            Entry::Chat { extra, .. } | Entry::Private { extra, .. } => Some(extra),
+            _ => None,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.extra().map_or(0, |x| x.id)
+    }
+}
+
+/// Svaret på `/søk` og `/festet`.
+pub struct Found {
+    pub title: String,
+    pub entries: Vec<Entry>,
+    /// Linjer rullet ned fra toppen.
+    pub scroll: usize,
 }
 
 /// All tilstand klienten tegner fra.
@@ -110,6 +141,22 @@ pub struct App {
     pub keys: HashMap<String, [u8; 32]>,
     /// Krypterte meldinger som venter på mottakerens nøkkel: (navn, tekst).
     pub pending: Vec<(String, String)>,
+    /// Meldingen som er valgt med tastaturet eller musa.
+    pub selected: Option<Selection>,
+    /// Svar, redigering eller egen reaksjon som skrives i feltet.
+    pub draft: Option<Draft>,
+    pub found: Option<Found>,
+    /// Finnes det eldre meldinger i rommet å hente?
+    pub more: bool,
+    pub loading_older: bool,
+    limit: usize,
+    /// Rull slik at den valgte meldingen synes ved neste tegning.
+    pub follow: Cell<bool>,
+    /// Rullingen tegningen endte på.
+    pub shown_scroll: Cell<usize>,
+    /// Meldings-id per synlige linje i loggen (0 = ingen), til museklikk.
+    pub rows: RefCell<Vec<u64>>,
+    pub transfers: Transfers,
 }
 
 struct TabState {
@@ -156,6 +203,8 @@ pub struct Effect {
     pub login: Option<Option<String>>,
     /// Enhetsnøkkel som skal huskes: konto og nøkkel.
     pub device: Option<(String, String)>,
+    /// Billett til en opplasting: merkelapp og billett.
+    pub ticket: Option<(String, String)>,
 }
 
 impl App {
@@ -197,6 +246,16 @@ impl App {
             identity: Identity::new(),
             keys: HashMap::new(),
             pending: Vec::new(),
+            selected: None,
+            draft: None,
+            found: None,
+            more: false,
+            loading_older: false,
+            limit: MAX_ENTRIES,
+            follow: Cell::new(false),
+            shown_scroll: Cell::new(0),
+            rows: RefCell::new(Vec::new()),
+            transfers: Transfers::default(),
         }
     }
 
@@ -223,15 +282,63 @@ impl App {
     pub fn system(&mut self, text: impl Into<String>) {
         self.push(Entry::System {
             time: now(),
-            text: text.into(),
+            // Kan inneholde navn og feilmeldinger utenfra.
+            text: markup::clean(&text.into()),
         });
+    }
+
+    /// Meldingene som vises: samtalen hvis en er åpen, ellers rommet.
+    pub fn shown(&self) -> &[Entry] {
+        if self.view.is_some() {
+            &self.dm_entries
+        } else {
+            &self.entries
+        }
+    }
+
+    /// Kalles etter hver tegning.
+    pub fn after_draw(&mut self) {
+        if self.follow.replace(false) {
+            self.scroll = self.shown_scroll.get();
+        }
+    }
+
+    /// Glemmer valg og utkast, f.eks. når man går til et annet rom.
+    pub fn reset_selection(&mut self) {
+        self.selected = None;
+        if matches!(self.draft, Some(Draft::Edit { .. })) {
+            self.input.clear();
+        }
+        self.draft = None;
+    }
+
+    pub fn close_view(&mut self) {
+        self.view = None;
+        self.scroll = 0;
+        self.reset_selection();
+    }
+
+    /// Linja som ber om eldre meldinger, når man har rullet til toppen.
+    pub fn want_older(&mut self) -> Option<String> {
+        if self.view.is_some()
+            || self.found.is_some()
+            || !self.more
+            || self.loading_older
+            || self.scroll < self.max_scroll.get()
+        {
+            return None;
+        }
+        let id = self.entries.iter().map(Entry::id).find(|id| *id > 0)?;
+        self.loading_older = true;
+        Some(format!("/eldre {id}"))
     }
 
     fn push(&mut self, entry: Entry) {
         self.entries.push(entry);
-        if self.entries.len() > MAX_ENTRIES {
-            self.entries.drain(..self.entries.len() - MAX_ENTRIES);
+        if self.entries.len() > self.limit {
+            self.entries.drain(..self.entries.len() - self.limit);
         }
+        self.follow.set(self.selected.is_some());
         // Står du og leser eldre meldinger, blir du stående der.
         if self.scroll > 0 {
             self.scroll += 1;
@@ -257,7 +364,12 @@ impl App {
 
     /// Tolker én linje fra serveren. Linjer som ikke er JSON (velkomsten) ignoreres.
     pub fn on_server_line(&mut self, line: &str) -> Effect {
-        match serde_json::from_str::<Event>(line) {
+        // Styretegn fra andre skal aldri nå terminalen, så alle tekster renses her.
+        let event = serde_json::from_str::<serde_json::Value>(line).and_then(|mut v| {
+            markup::clean_value(&mut v);
+            serde_json::from_value::<Event>(v)
+        });
+        match event {
             Ok(event) => self.on_event(event, true),
             Err(_) => {
                 // En server eldre enn v0.3 forstår ikke /json og svarer med ren tekst.
@@ -272,6 +384,143 @@ impl App {
         }
     }
 
+    /// Gjør en melding om til en linje i loggen.
+    fn to_entry(&self, event: &Event) -> Option<Entry> {
+        let me = self.my_name();
+        match event {
+            Event::Chat {
+                from,
+                text,
+                ts,
+                extra,
+            } => {
+                let mine = me == Some(from.name.as_str());
+                let answered = extra.reply.as_ref().map(|q| q.name.as_str());
+                let mention =
+                    !mine && me.is_some_and(|m| markup::mentions(text, m) || answered == Some(m));
+                Some(Entry::Chat {
+                    time: clock(*ts),
+                    from: from.clone(),
+                    text: text.clone(),
+                    mine,
+                    mention,
+                    extra: Box::new(extra.clone()),
+                })
+            }
+            Event::Private {
+                from,
+                to,
+                text,
+                ts,
+                extra,
+            } => {
+                let mine = me == Some(from.name.as_str());
+                let encrypted = e2e::is_sealed(text);
+                let text = if encrypted {
+                    let peer = if mine { self.keys.get(to) } else { None };
+                    self.identity
+                        .open(text, peer)
+                        .map(|t| markup::clean(&t))
+                        .unwrap_or_else(|| "🔒 (kunne ikke dekryptere)".into())
+                } else {
+                    text.clone()
+                };
+                Some(Entry::Private {
+                    time: clock(*ts),
+                    from: from.clone(),
+                    to: to.clone(),
+                    text,
+                    mine,
+                    encrypted,
+                    extra: Box::new(extra.clone()),
+                })
+            }
+            Event::Action { from, text, ts } => Some(Entry::Action {
+                time: clock(*ts),
+                from: from.clone(),
+                text: text.clone(),
+            }),
+            Event::System { text, ts } => Some(Entry::System {
+                time: clock(*ts),
+                text: text.clone(),
+            }),
+            Event::Image {
+                from,
+                w,
+                h,
+                data,
+                ts,
+            } => {
+                // Et bilde større enn det vi selv sender, tegnes ikke.
+                let max = rust_chat::protocol::MAX_IMAGE_W;
+                (*w <= max && *h <= rust_chat::protocol::MAX_IMAGE_H).then(|| Entry::Image {
+                    time: clock(*ts),
+                    pixels: decode_image(*w, *h, data),
+                    from: from.clone(),
+                    w: *w,
+                    h: *h,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Setter den endrede meldingen inn der den gamle står.
+    fn update(&mut self, event: &Event) {
+        let Some(new) = self.to_entry(event).filter(|e| e.id() > 0) else {
+            return;
+        };
+        let id = new.id();
+        let found = self.found.as_mut().map(|f| f.entries.iter_mut());
+        for old in self
+            .entries
+            .iter_mut()
+            .chain(self.dm_entries.iter_mut())
+            .chain(found.into_iter().flatten())
+            .filter(|e| e.id() == id)
+        {
+            let mut new = new.clone();
+            // Kan vi ikke dekryptere på nytt, beholder vi teksten vi hadde.
+            if let (
+                Entry::Private {
+                    text,
+                    encrypted: true,
+                    ..
+                },
+                Entry::Private {
+                    text: had,
+                    extra: was,
+                    ..
+                },
+            ) = (&mut new, &*old)
+                && text.starts_with("🔒 (")
+                && !was.edited
+            {
+                text.clone_from(had);
+            }
+            *old = new;
+        }
+        self.follow.set(self.selected.is_some());
+    }
+
+    fn delete(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        self.entries.retain(|e| e.id() != id);
+        self.dm_entries.retain(|e| e.id() != id);
+        if let Some(f) = &mut self.found {
+            f.entries.retain(|e| e.id() != id);
+        }
+        if self.selected.as_ref().is_some_and(|s| s.id == id) {
+            self.selected = None;
+        }
+        if self.draft.as_ref().is_some_and(|d| d.id() == id) {
+            self.reset_selection();
+            self.system("Meldingen du holdt på med, ble slettet.");
+        }
+    }
+
     /// `live` er `false` for historikk: den skal ikke pipe.
     pub fn on_event(&mut self, event: Event, live: bool) -> Effect {
         let mut effect = Effect::default();
@@ -282,74 +531,87 @@ impl App {
                 self.me = Some(profile);
                 if room != self.room {
                     self.room = room;
+                    self.reset_selection();
+                    self.found = None;
+                    self.more = false;
                     self.game_cursor = 4;
                 }
                 if first {
                     self.system("Skriv /hjelp for kommandoer. Tab fullfører, /tema bytter farger.");
                 }
             }
-            Event::Chat { from, text, ts, .. } => {
-                self.typing.remove(&from.name);
-                let mine = me.as_deref() == Some(from.name.as_str());
-                let mention = !mine && me.as_deref().is_some_and(|m| markup::mentions(&text, m));
-                effect.notify = live && mention;
-                self.push(Entry::Chat {
-                    time: clock(ts),
-                    from,
-                    text,
-                    mine,
-                    mention,
-                });
-            }
-            Event::Action { from, text, ts } => self.push(Entry::Action {
-                time: clock(ts),
-                from,
-                text,
-            }),
-            Event::Private {
-                from, to, text, ts, ..
-            } => {
-                let mine = me.as_deref() == Some(from.name.as_str());
-                effect.notify = live && !mine;
-                let encrypted = e2e::is_sealed(&text);
-                let text = if encrypted {
-                    let peer = if mine { self.keys.get(&to) } else { None };
-                    self.identity
-                        .open(&text, peer)
-                        .unwrap_or_else(|| "🔒 (kunne ikke dekryptere)".into())
-                } else {
-                    text
-                };
-                let peer = if mine { to.clone() } else { from.name.clone() };
-                let entry = Entry::Private {
-                    time: clock(ts),
-                    from,
-                    to,
-                    text,
-                    mine,
-                    encrypted,
-                };
-                // I en åpen samtale havner meldingen der; ellers i rommet som et varsel.
-                if self
-                    .view
-                    .as_deref()
-                    .is_some_and(|v| v.eq_ignore_ascii_case(&peer))
-                {
-                    self.dm_entries.push(entry);
-                    effect.notify = false;
-                } else {
+            event @ (Event::Chat { .. }
+            | Event::Action { .. }
+            | Event::System { .. }
+            | Event::Image { .. }) => {
+                if let Event::Chat { from, .. } = &event {
+                    self.typing.remove(&from.name);
+                }
+                if let Some(entry) = self.to_entry(&event) {
+                    effect.notify = live && matches!(entry, Entry::Chat { mention: true, .. });
                     self.push(entry);
                 }
             }
-            Event::System { text, ts } => self.push(Entry::System {
-                time: clock(ts),
-                text,
-            }),
+            Event::Private {
+                ref from, ref to, ..
+            } => {
+                let mine = me.as_deref() == Some(from.name.as_str());
+                effect.notify = live && !mine;
+                let peer = if mine { to.clone() } else { from.name.clone() };
+                if let Some(entry) = self.to_entry(&event) {
+                    // I en åpen samtale havner meldingen der; ellers i rommet som et varsel.
+                    if self
+                        .view
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(&peer))
+                    {
+                        self.dm_entries.push(entry);
+                        self.follow.set(self.selected.is_some());
+                        effect.notify = false;
+                    } else {
+                        self.push(entry);
+                    }
+                }
+            }
+            Event::Update { event } => self.update(&event),
+            Event::Deleted { id } => self.delete(id),
+            Event::Older { events, more } => {
+                self.loading_older = false;
+                self.limit = (self.limit + events.len()).min(MAX_OLDER);
+                self.more = more && self.limit < MAX_OLDER;
+                let older: Vec<Entry> = events.iter().filter_map(|e| self.to_entry(e)).collect();
+                self.entries.splice(0..0, older);
+                if self.entries.len() > self.limit {
+                    self.entries.drain(..self.entries.len() - self.limit);
+                }
+                self.follow.set(self.selected.is_some());
+            }
+            Event::RoomDetails(d) => {
+                for text in d.lines() {
+                    let ts = rust_chat::protocol::now();
+                    self.on_event(Event::System { text, ts }, live);
+                }
+            }
+            Event::Found { title, events } => {
+                let entries = events.iter().filter_map(|e| self.to_entry(e)).collect();
+                self.selected = None;
+                self.found = Some(Found {
+                    title,
+                    entries,
+                    scroll: 0,
+                });
+            }
+            Event::Ticket { ticket, tag } => effect.ticket = Some((tag, ticket)),
             Event::Users { users } => self.users = users,
             Event::Rooms { rooms } => self.rooms = rooms,
             Event::History { events } => {
                 self.entries.clear();
                 self.scroll = 0;
+                self.reset_selection();
+                self.found = None;
+                self.limit = MAX_ENTRIES;
+                self.loading_older = false;
+                self.more = events.len() >= PAGE;
                 let had_history = !events.is_empty();
                 for e in events {
                     self.on_event(e, false);
@@ -362,39 +624,16 @@ impl App {
                 self.typing.insert(name, Instant::now());
             }
             Event::Game { game } => self.game = game,
-            Event::Image {
-                from,
-                w,
-                h,
-                data,
-                ts,
-            } => self.push(Entry::Image {
-                time: clock(ts),
-                pixels: decode_image(w, h, &data),
-                from,
-                w,
-                h,
-            }),
-            // Talechat finnes bare i skrivebordsappen.
-            Event::Found { title, events } => {
-                self.system(format!("{title}: {} treff", events.len()));
-                for e in events {
-                    if let Some((from, text)) = e.message() {
-                        self.system(format!("{}: {text}", from.name));
-                    }
-                }
-            }
             Event::Kicked { reason, .. } => self.system(&reason),
-            // Dette finnes foreløpig bare i appen.
-            Event::Update { .. }
-            | Event::Deleted { .. }
-            | Event::Older { .. }
-            | Event::Assets { .. }
+            // Dette finnes bare i appen.
+            Event::Assets { .. }
             | Event::Board { .. }
-            | Event::Ticket { .. }
             | Event::Blocked { .. }
             | Event::Voice { .. }
+            | Event::VoiceEnded { .. }
             | Event::Audio { .. }
+            | Event::Activity { .. }
+            | Event::Unread { .. }
             | Event::Screens { .. }
             | Event::Screen { .. } => {}
             Event::Canvas { cells } => {
@@ -422,12 +661,14 @@ impl App {
             Event::LoggedOut => {
                 self.logged_in = None;
                 self.conversations.clear();
-                self.view = None;
+                self.close_view();
                 effect.login = Some(None);
             }
             Event::Conversations { list } => self.conversations = list,
             Event::Dms { with, events } => {
                 self.view = Some(with.clone());
+                self.reset_selection();
+                self.found = None;
                 self.dm_entries.clear();
                 self.scroll = 0;
                 for e in events {
@@ -515,6 +756,8 @@ impl App {
                     *cell = c;
                 }
             }
+            // Terminalklienten ber ikke om kvitteringer.
+            Event::Receipts | Event::Receipt { .. } => {}
         }
         if effect.notify {
             self.unseen += 1;
